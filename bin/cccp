@@ -41,6 +41,7 @@ Subcommands:
 import argparse
 import concurrent.futures
 import contextlib
+import email.utils
 import json
 import logging
 import logging.handlers
@@ -1875,6 +1876,27 @@ def write_pidfile(slug, me, log_fn):
         log_fn(f"pidfile write failed ({type(e).__name__}: {e})")
 
 
+DELIVERY_GRACE_SECONDS = 30   # slack for clock skew between a sender's `ts` and my clock: a rare duplicate beats a rare loss
+
+
+def delivery_since(slug, me, armed):
+    """Where a starting watchtower's delivery resumes (#61): every record addressed to me with a `ts` at or after this is delivered,
+    broadcasts and DMs alike, so a dispatch waits in the container for me as the cell model promises. Taken from the records a
+    predecessor left, which must be read before this watchtower writes its own:
+    - its stop record, with no pid record left over: a clean stop, a leave, or a serve restart resumes from when it stopped;
+    - else `armed`, when my process came up: a new session, for which nothing earlier was ever addressed to it - or a hard death
+      (a pid record still present), whose last delivery nothing recorded. Resuming from when that one started would replay its
+      whole session, so the outage is lost instead, and `cccp read` shows it.
+    The caller's poll only lists yesterday through tomorrow, which caps how far back a rejoin can reach."""
+    since = parse_ts(armed)
+    if not pid_path(slug, me).exists():
+        try:
+            since = parse_ts(json.loads(last_stop_path(slug, me).read_text())["ts"]) or since
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    return (since - timedelta(seconds=DELIVERY_GRACE_SECONDS)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
 def clear_pidfile(slug, me):
     """Remove the pid record if it is still OURS. The record is shared ground
     between a watchtower and whatever replaces it, and an unconditional unlink
@@ -1939,10 +1961,10 @@ def read_inbox(slug, me, offset, log_fn):
 
 
 class Watchtower:
-    """Polls the cell prefix and emits one event line per new dispatch. A live-
-    event stream: it skips backlog at startup (no replay). The only local state is
-    the alias map, learned from `alias` records; identity and history otherwise
-    live in the container.
+    """Polls the cell prefix and emits one event line per new dispatch. It
+    delivers what was addressed to me from `since` on (see delivery_since) and
+    skips the backlog before it. The only local state is the alias map, learned
+    from `alias` records; identity and history otherwise live in the container.
 
     One instance is one cell. Under `cccp watchtower <slug>` it also owns the
     process (run); under `cccp watchtower --serve` a Serve loop holds one per
@@ -1951,8 +1973,10 @@ class Watchtower:
 
     def __init__(self, client, prefix, slug, me, idle_initial,
                  idle_max=IDLE_MAX_SECONDS, log=None, quiet=(),
-                 autodownload_max=None, store=None, also=(), active_hours=ACTIVE_HOURS_DEFAULT):
+                 autodownload_max=None, store=None, also=(), active_hours=ACTIVE_HOURS_DEFAULT, armed=None):
         self.client = client
+        # Read before run/_join writes our own pid record over a predecessor's.
+        self.since = delivery_since(slug, me, armed or now_iso())
         self.active_hours = active_hours   # seed aliases only from the day folders this window reaches
         self.prefix = prefix
         self.slug = slug
@@ -1966,6 +1990,7 @@ class Watchtower:
                                   # coordination hub suppresses 'filesystem' - the
                                   # file still auto-downloads, just no notify turn)
         self.hwm = {}        # gazette blob path -> bytes consumed; a comrade has one per day file
+        self.backlog = {}    # gazette blob path -> where the backlog initial_scan left for the first poll ends (#61)
         # Bytes consumed of my own inbox (see inbox_path). In memory only, never
         # persisted: commands are for a live watchtower, so a new one starts from
         # a truncated file with nothing to restore.
@@ -2059,11 +2084,21 @@ class Watchtower:
             return gazettes
 
     def initial_scan(self):
-        """Fast-forward HWMs to skip existing backlog (no replay). Returns how
+        """Fast-forward each HWM past a gazette's backlog, except a peer's
+        gazette written since `since`: that one starts at 0, so the first poll,
+        after `ready`, delivers what it holds from `since` on (#61). Returns how
         many comrades wrote in the polled days."""
         gazettes = self._scan()
+        since = parse_ts(self.since)
         for path, props in gazettes.items():
-            self.hwm[path] = props["size"]
+            try:
+                fresh = email.utils.parsedate_to_datetime(props["last_modified"]) >= since
+            except (TypeError, ValueError):
+                fresh = True   # no usable mtime: read it rather than risk a loss
+            if fresh and props["comrade"] != self.me:
+                self.hwm[path], self.backlog[path] = 0, props["size"]
+            else:
+                self.hwm[path] = props["size"]
         return len({g["comrade"] for g in gazettes.values()})
 
     def seed_aliases(self):
@@ -2411,9 +2446,13 @@ class Watchtower:
             st, data = self.client.get_range(path, offset)
             if st not in (200, 206):
                 continue
-            records, consumed = journal_records(
-                data, on_bad=lambda c, who=comrade: self._log(
-                    f"skip unparseable gazette line from {who}: {c[:120]!r}"))
+            on_bad = lambda c, who=comrade: self._log(f"skip unparseable gazette line from {who}: {c[:120]!r}")
+            # The backlog initial_scan left unread (#61) is delivered from `since` on; what came after it is live, and live
+            # delivery never judges a sender's clock. A cut mid-line just leaves that line to the live half.
+            backlog, consumed = journal_records(data[:max(0, self.backlog.pop(path, 0) - offset)], on_bad)
+            records, live = journal_records(data[consumed:], on_bad)
+            records = [d for d in backlog if d.get("ts", "") >= self.since] + records
+            consumed += live
             for d in records:
                 # Learn aliases from every visible record (not just those addressed
                 # to me - intros broadcast), before the render filter. A sender's
@@ -2583,6 +2622,7 @@ class Serve:
         self.stop = False
         self.stop_reason = None
         self.ppid = os.getppid()   # see Watchtower: never outlive our creator
+        self.armed = now_iso()     # a new session's cells deliver from here, so a DM sent before its join still arrives (#61)
         self._interrupt = threading.Event()
         self.wake_requested = False
 
@@ -2773,7 +2813,7 @@ class Serve:
         cell = Watchtower(self.client, self.cfg["PREFIX"], slug, self.me, idle_s,
                           log=self.log, quiet=quiet,
                           autodownload_max=self.cfg["AUTODOWNLOAD_MAX"],
-                          store=store_label(self.cfg), also=also, active_hours=self.cfg["ACTIVE_HOURS"])
+                          store=store_label(self.cfg), also=also, active_hours=self.cfg["ACTIVE_HOURS"], armed=self.armed)
         cell._reset_inbox()
         cell._write_pidfile()
         try:

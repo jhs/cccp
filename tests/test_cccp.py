@@ -3222,6 +3222,90 @@ class AliasRecords(unittest.TestCase):
         self.assertEqual(self._read(from_=self.ME).count("from="), 1)
 
 
+class DeliverySince(unittest.TestCase):
+    """#61: a watchtower delivers every record addressed to it from its start point on - broadcast or DM alike - so a dispatch sent
+    before the join completes is delivered after `ready`, not fast-forwarded past. The start point is the stop record's `ts` after a
+    clean stop, else when the process was armed (a new session, or a hard death), less DELIVERY_GRACE_SECONDS."""
+
+    ME = "me@h:cc-aaaaaa"
+    A = "a@h:cc-111111"
+    OLD = "old@h:cc-999999"
+
+    def setUp(self):
+        self.data = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.data, True))
+        self.env = _isolated_env(self.data, CCCP_COMRADE_ID=self.ME)
+        self.env.__enter__()
+        self.addCleanup(lambda: self.env.__exit__(None, None, None))
+        self.client = cccp.make_backend(cccp.resolve_config())
+
+    @staticmethod
+    def _ago(seconds):
+        return (cccp.datetime.now(cccp.timezone.utc) - cccp.timedelta(seconds=seconds)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    def _send(self, body, to, ts):
+        rec = {"type": "message", "from": self.A, "ts": ts, "to": to, "body": body}
+        self.client.append_block(cccp.gazette_path("", "demo", self.A), (json.dumps(rec) + "\n").encode())
+
+    def _record(self, path, rec):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(rec))
+
+    def _bodies(self, wt, polls=1):
+        wt.emitted = []
+        wt._emit = wt.emitted.append
+        wt.start()
+        for _ in range(polls):
+            wt._poll_once()
+        return [json.loads(re.search(r' body=(".*")$', line).group(1)) for line in wt.emitted if line.startswith("message ")]
+
+    def test_a_dm_sent_before_the_join_is_delivered_once_after_ready(self):
+        armed = self._ago(60)
+        self._send("long before", [self.ME], self._ago(600))
+        self._send("DM-1 before the join", [self.ME], self._ago(30))
+        self._send("broadcast before the join", ["*"], self._ago(20))
+        self._send("to someone else", ["x@h:cc-000000"], self._ago(10))
+        wt = cccp.Watchtower(self.client, "", "demo", self.ME, 0, armed=armed)
+        self.assertEqual(self._bodies(wt, polls=2), ["DM-1 before the join", "broadcast before the join"])
+        self.assertTrue(wt.emitted[0].startswith("ready "), "the backlog follows `ready`, never precedes it")
+
+    def test_a_clean_restart_resumes_from_its_stop_record(self):
+        self._record(cccp.last_stop_path("demo", self.ME), {"ts": self._ago(300), "reason": "signal_15", "pid": 1})
+        self._send("delivered before the stop", [self.ME], self._ago(400))
+        self._send("sent while down", [self.ME], self._ago(200))
+        wt = cccp.Watchtower(self.client, "", "demo", self.ME, 0)
+        self.assertEqual(self._bodies(wt), ["sent while down"])
+
+    def test_a_hard_death_resumes_from_the_arm_time_not_its_whole_session(self):
+        self._record(cccp.last_stop_path("demo", self.ME), {"ts": self._ago(7200), "reason": "leave", "pid": 1})
+        self._record(cccp.pid_path("demo", self.ME), {"pid": 1, "started": self._ago(3600)})
+        self._send("delivered by the dead process", [self.ME], self._ago(1800))
+        self._send("sent as I came up", [self.ME], self._ago(10))
+        wt = cccp.Watchtower(self.client, "", "demo", self.ME, 0, armed=self._ago(20))
+        self.assertEqual(self._bodies(wt), ["sent as I came up"])
+
+    def test_an_also_id_is_delivered_by_the_same_rule(self):
+        self._send("to my predecessor", [self.OLD], self._ago(10))
+        wt = cccp.Watchtower(self.client, "", "demo", self.ME, 0, also=[self.OLD], armed=self._ago(30))
+        self.assertEqual(self._bodies(wt), ["to my predecessor"])
+
+    def test_live_delivery_never_judges_the_senders_clock(self):
+        wt = cccp.Watchtower(self.client, "", "demo", self.ME, 0, armed=self._ago(30))
+        self.assertEqual(self._bodies(wt), [])
+        self._send("from a slow clock", [self.ME], self._ago(3600))
+        wt._poll_once()
+        self.assertIn('body="from a slow clock"', wt.emitted[-1])
+
+    def test_a_gazette_quiet_since_the_start_is_never_read(self):
+        self._send("old news", ["*"], self._ago(900))
+        path = cccp.gazette_path("", "demo", self.A)
+        os.utime(self.client._abs(path), (cccp.time.time() - 900,) * 2)
+        wt = cccp.Watchtower(self.client, "", "demo", self.ME, 0, armed=self._ago(30))
+        wt.initial_scan()
+        self.assertEqual(wt.hwm[path], len(self.client.get(path)[1]))
+        self.assertEqual(wt.backlog, {})
+
+
 class DayGazettes(unittest.TestCase):
     """#57: writers append to `gazettes/<UTC YYYY-MM-DD>/<id>.jsonl` and never to a flat gazette. Nothing runs at midnight: the first
     write of a day creates that day's file (201), and only that write starts the file with the remembered `alias` record, in the
@@ -3357,7 +3441,8 @@ class DayGazettes(unittest.TestCase):
 
         self._dispatch(self.A, "one")
         self._dispatch(self.B, "from b")
-        self.assertEqual(polled(), ["one", "from b"])
+        # The intro landed inside the start's skew grace, so it is delivered too (#61) - once, and before the live records.
+        self.assertEqual(polled(), ["Alias: Anchor - here", "one", "from b"])
         self.clock.day = self.DAY2
         self._dispatch(self.A, "two")
         self.assertEqual(polled(), ["two"])
