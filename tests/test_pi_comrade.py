@@ -746,7 +746,8 @@ class SurviveHardDeath(unittest.TestCase):
         self.assertLess(kill.index("tower.released = true"), kill.index("tower.proc.kill()"),
                         "mark it released before the kill, or its shutdown line can beat the mark")
         arm = re.search(r'function armWatchtower.*?\n\t\}', self.src, re.DOTALL).group(0)
-        reader = arm.split("input: proc.stdout!")[1].split("input: proc.stderr!")[0]
+        # Checked where the stdout lines are delivered: flush, which batches them as the Monitor does (#68).
+        reader = arm.split("const flush")[1].split("input: proc.stderr!")[0]
         self.assertIn("tower.released", reader, "a released watchtower's last lines belong to the session that ended")
         exit_handler = arm.split('proc.on("exit"')[1]
         self.assertLess(exit_handler.index("tower.released"), exit_handler.index("emit("),

@@ -233,6 +233,8 @@ type Stash = {
 
 /** Namespaced because `globalThis` is shared with the whole Pi runtime and every other extension. */
 const STASH_KEY = "__cccpComradeStash";
+/** How long a watchtower's stdout lines gather into one message: the Monitor tool's window, measured at ~200 ms (#68). */
+const LINE_BATCH_MS = 200;
 /** How long cccp_join waits for the watchtower's `ready` (#60) — `cccp join`'s JOIN_READY_TIMEOUT_SECONDS, for the same reason. */
 const JOIN_READY_TIMEOUT_MS = 60_000;
 
@@ -667,14 +669,21 @@ export default function (pi: ExtensionAPI) {
 		stash.towers.set(cell, tower);
 		proc.on("error", () => settle("exited"));
 		proc.on("exit", () => settle("exited"));
-		readline.createInterface({ input: proc.stdout! }).on("line", (line) => {
-			if (line.startsWith("ready ")) settle("ready");
+		// Full parity with the Monitor tool a Claude Code comrade gets: lines that land within LINE_BATCH_MS are one message, and
+		// every message costs a turn. A multi-line burst (#68), or a deadline line with its message, is then one turn, not one per line.
+		let batch: string[] = [];
+		const flush = () => {
+			const lines = batch;
+			batch = [];
 			if (tower.released) {
-				log("INFO", `Drop cell ${cell} line from a watchtower released at a session switch: ${line}`);
+				log("INFO", `Drop cell ${cell} lines from a watchtower released at a session switch: ${JSON.stringify(lines)}`);
 				return;
 			}
-			// Full parity with the Monitor tool a Claude Code comrade gets: every cell event costs a turn.
-			emit(stash, cell, { content: eventMessage(cell, line), deliverAs: "followUp", triggerTurn: true });
+			emit(stash, cell, { content: eventMessage(cell, lines.join("\n")), deliverAs: "followUp", triggerTurn: true });
+		};
+		readline.createInterface({ input: proc.stdout! }).on("line", (line) => {
+			if (line.startsWith("ready ")) settle("ready");
+			if (batch.push(line) === 1) setTimeout(flush, LINE_BATCH_MS);
 		});
 		readline.createInterface({ input: proc.stderr! }).on("line", (line) => {
 			log("WARN", `Cell ${cell} watchtower stderr: ${line}`);

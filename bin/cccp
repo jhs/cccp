@@ -88,6 +88,8 @@ POLL_LADDER = (            # seconds; the adaptive inter-poll gap. First entry i
                            # LIST against the backend and a comrade takes
                            # multiple seconds just to emit a message anyway.
 TRUNCATE_THRESHOLD = 500   # max chars per watchtower stdout line (Monitor cuts at 500)
+BURST_BUDGET = 2750   # max chars one poll prints (#68): the Monitor merges lines that land within ~200 ms into one notification,
+                      # measured to cut near 3,000 UTF-16 units. Every line is ASCII (json.dumps keeps ensure_ascii), so chars = units.
 WATCH_IDLE_DEFAULT_MIN = 30   # minutes of silence before a cell's first `idle` heartbeat;
                               # `--idle`, CCCP_IDLE and config override it (watch_options)
 QUIET_EVENTS = ("filesystem",)   # event types `--quiet` / CCCP_QUIET may suppress
@@ -1299,43 +1301,80 @@ def render_overflow_event(d):
             f"recipients={n_recip} chars={len(body)} overflow=true")
 
 
-def render_message_event(d):
+def preview_layout(d):
+    """The one-line form of a message: (line, n) where n is how many body chars the line shows. The whole body when it fits
+    TRUNCATE_THRESHOLD, else the `truncated=true preview=` form, else the overflow form (n=0). `cccp read --ts` continues from n,
+    so it and the watchtower must never compute this apart (#8)."""
     body = d.get("body", "")
     to = render_to(d.get("to", ["*"]))
     full = f"message from={d['from']} ts={d['ts']} to={to} body={json.dumps(body)}"
     if len(full) <= TRUNCATE_THRESHOLD:
-        return full
-    budget = preview_budget(d["from"], d["ts"], to, len(body))
-    preview, _ = preview_split(body, budget)
-    truncated = (f"message from={d['from']} ts={d['ts']} to={to} "
-                 f"chars={len(body)} truncated=true preview=\"{preview}\"")
-    best = truncated if len(truncated) < len(full) else full
-    if len(best) <= TRUNCATE_THRESHOLD:
-        return best
-    return render_overflow_event(d)
-
-
-def message_read_output(d, full=False):
-    """What `cccp read --ts` prints for one message. Default = the body remainder
-    PAST the watchtower preview cutoff (with a marker), so the reader doesn't
-    re-pay for the prefix it already saw in the event. full=True (or an
-    untruncated message) returns the whole body. The split point is recomputed
-    from the same preview_budget/preview_split the watchtower used, so it matches
-    byte-for-byte - no delivery state is stored."""
-    body = d.get("body", "")
-    to = render_to(d.get("to", ["*"]))
-    full_line = f"message from={d['from']} ts={d['ts']} to={to} body={json.dumps(body)}"
-    if full or len(full_line) <= TRUNCATE_THRESHOLD:
-        return body
+        return full, len(body)
     budget = preview_budget(d["from"], d["ts"], to, len(body))
     preview, n = preview_split(body, budget)
     truncated = (f"message from={d['from']} ts={d['ts']} to={to} "
                  f"chars={len(body)} truncated=true preview=\"{preview}\"")
-    best = truncated if len(truncated) < len(full_line) else full_line
-    if len(best) > TRUNCATE_THRESHOLD:
+    if len(truncated) <= TRUNCATE_THRESHOLD:
+        return truncated, n
+    return render_overflow_event(d), 0
+
+
+def burst_lines(d):
+    """A body too long for one line as one burst of lines, each within TRUNCATE_THRESHOLD (#68), or None when even the first
+    line's header leaves no room. The decoded body is cut, preferring the last whitespace in a part's second half, and each part
+    JSON-encoded on its own, so no escape is ever split and the parts concatenate back to the body exactly:
+
+        message from=<id> ts=<ts> to=<to> chars=<n> parts=<k> body="<part 1>"
+        part 2/<k> ts=<ts> body="<part 2>"
+
+    A continuation starts with its own word, never `message`, and carries `ts`, so a burst the Monitor splits still rejoins.
+    Under BURST_BUDGET a burst is at most 6 lines, so `parts` is one digit and every header's length is known up front."""
+    body = d.get("body", "")
+    to = render_to(d.get("to", ["*"]))
+    head = f"message from={d['from']} ts={d['ts']} to={to} chars={len(body)} parts=0 body=\"\""
+    cont = f"part 0/0 ts={d['ts']} body=\"\""
+    parts, rest = [], body
+    while rest:
+        inner, n = preview_split(rest, TRUNCATE_THRESHOLD - len(cont if parts else head))
+        if n == 0 or len(parts) == 9:
+            return None
+        if n < len(rest):
+            cut = max((i for i in range(n // 2, n) if rest[i].isspace()), default=None)
+            if cut is not None:
+                n = cut + 1
+                inner = json.dumps(rest[:n])[1:-1]
+        parts.append(inner)
+        rest = rest[n:]
+    k = len(parts)
+    return ([f"message from={d['from']} ts={d['ts']} to={to} chars={len(body)} parts={k} body=\"{parts[0]}\""]
+            + [f"part {i}/{k} ts={d['ts']} body=\"{p}\"" for i, p in enumerate(parts[1:], 2)])
+
+
+def render_message_event(d, budget=BURST_BUDGET):
+    """A message's event text: one line when it fits, else the whole body as a burst of lines when the burst fits `budget` -
+    what is left of the poll's BURST_BUDGET - else the one-line preview, continued by `cccp read --ts` (#68)."""
+    line, n = preview_layout(d)
+    body = d.get("body", "")
+    if n == len(body) or len(json.dumps(body)) > budget:
+        return line   # fits one line, or cannot fit the budget however it is cut
+    burst = burst_lines(d)
+    if burst and sum(len(b) + 1 for b in burst) <= budget:
+        return "\n".join(burst)
+    return line
+
+
+def message_read_output(d, full=False):
+    """What `cccp read --ts` prints for one message. Default = the body past the
+    one-line preview cutoff (with a marker), so a reader that saw the preview
+    doesn't re-pay for it; a reader that got the whole body as a burst (#68)
+    needs no read at all. full=True (or a body that fits one line, or the
+    overflow form, which shows none) returns the whole body. The cut comes from
+    the same preview_layout the watchtower used - no delivery state is stored."""
+    body = d.get("body", "")
+    _, n = preview_layout(d)
+    if full or n in (0, len(body)):
         return body
-    marker = f"[…from char {n}]"
-    return f"{marker}\n{body[n:]}"
+    return f"[…from char {n}]\n{body[n:]}"
 
 
 def render_filesystem_event(d):
@@ -1845,8 +1884,9 @@ def emit_event(line, log_fn):
     survive. (Python ignores SIGPIPE, so a dead pipe raises here instead of
     killing us.) `log_fn` is the caller's always-on _log - the record of WHY we
     stopped, which is what the #503 catch wanted."""
-    if len(line) > TRUNCATE_THRESHOLD:
-        line = line[:TRUNCATE_THRESHOLD - 14] + " overflow=true"
+    # A burst (#68) is several lines in one write, so they reach the Monitor together; the cap is per line.
+    line = "\n".join(part if len(part) <= TRUNCATE_THRESHOLD else part[:TRUNCATE_THRESHOLD - 14] + " overflow=true"
+                     for part in line.split("\n"))
     try:
         print(line, flush=True)
     except BrokenPipeError as e:
@@ -2508,7 +2548,13 @@ class Watchtower:
         if alias_dirty:
             save_aliases(self.slug, self.me, self.aliases)
         messages.sort(key=lambda x: x[0])
+        # Everything one poll prints lands in one Monitor notification, so a message renders against what is left of the
+        # poll's BURST_BUDGET: two long messages in one poll must not add up past the Monitor's cut (#68).
+        left = BURST_BUDGET
         for ts_str, line in messages:
+            if callable(line):
+                line = line(left)
+            left -= len(line) + 1
             self._emit(line)
             # lag_ms = how far the message's stated `ts` is behind the wall
             # clock right now - this comrade's local view of end-to-end latency
@@ -2573,7 +2619,8 @@ class Watchtower:
             return None
         t = d.get("type")
         if t == "message":
-            return render_message_event(self._aliased(d))
+            aliased = self._aliased(d)
+            return lambda budget: render_message_event(aliased, budget)   # rendered at emit time, see _poll_once
         if t == "filesystem":
             line = self._render_filesystem(d)   # keep the download/unpublish side
             if t in self.quiet:                 # effect; suppress only the notification

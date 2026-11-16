@@ -66,7 +66,7 @@ class TruncatedEvent(unittest.TestCase):
     def setUp(self):
         self.body = "DECISION: " + "alpha bravo charlie delta " * 60  # ~1500 chars
         self.d = msg(self.body)
-        self.line = cccp.render_message_event(self.d)
+        self.line = cccp.render_message_event(self.d, budget=0)   # the one-line fallback: no burst budget left (#68)
 
     def test_truncated_line_fits_monitor_envelope(self):
         self.assertIn("truncated=true", self.line)
@@ -85,8 +85,8 @@ class HugeHeader(unittest.TestCase):
         body = "important " * 80
         to_list = [f"comrade{i}@host{i}:{'a' * 6}" for i in range(12)]
         d = msg(body, to=to_list)
-        line = cccp.render_message_event(d)
-        self.assertLessEqual(len(line), cccp.TRUNCATE_THRESHOLD)
+        for line in cccp.render_message_event(d).split("\n"):
+            self.assertLessEqual(len(line), cccp.TRUNCATE_THRESHOLD)
 
     def test_short_body_huge_header_prefers_full_form(self):
         """When truncation syntax costs more bytes than the full body, use full."""
@@ -145,10 +145,10 @@ class Overflow(unittest.TestCase):
             for body_len in (0, 2, 100, 500, 2000):
                 to_list = [f"c{i}@h{i}:{'a'*6}" for i in range(n_recip)]
                 d = msg("x" * body_len, to=to_list)
-                line = cccp.render_message_event(d)
-                self.assertLessEqual(
-                    len(line), cccp.TRUNCATE_THRESHOLD,
-                    f"recipients={n_recip} body={body_len} len={len(line)}")
+                for line in cccp.render_message_event(d).split("\n"):   # every line of a burst (#68)
+                    self.assertLessEqual(
+                        len(line), cccp.TRUNCATE_THRESHOLD,
+                        f"recipients={n_recip} body={body_len} len={len(line)}")
 
     def test_guarantee_no_filesystem_event_ever_exceeds_threshold(self):
         """Sweep across recipient counts and path lengths. Every rendered
@@ -163,6 +163,106 @@ class Overflow(unittest.TestCase):
                 self.assertLessEqual(
                     len(line), cccp.TRUNCATE_THRESHOLD,
                     f"recipients={n_recip} path={path_len} len={len(line)}")
+
+
+class MessageBursts(unittest.TestCase):
+    """#68: a body too long for one line arrives whole, as one burst of lines the Monitor delivers as one notification, when the
+    burst fits what is left of the poll's BURST_BUDGET; otherwise it falls back to the one-line preview plus `cccp read --ts`."""
+
+    BODIES = {
+        "ascii": "DECISION: " + "alpha bravo charlie delta " * 60,
+        "escapes": ('line "one"\nline\ttwo \\ back\\slash ' * 40),
+        "emoji": "status 😀 ok 🚀 go " * 35,
+        "zwj": "family 👨‍👩‍👧‍👦 and 🏳️‍🌈 here " * 15,
+        "flags": "🇯🇵🇺🇸🇫🇷 " * 20,
+        "cjk": "決定事項は次のとおりです。" * 20,
+        "unbroken": "x" * 2000,
+    }
+
+    @staticmethod
+    def _units(line):
+        return len(line.encode("utf-16-le")) // 2
+
+    @staticmethod
+    def _body(line):
+        return json.loads(re.search(r' body=(".*")$', line).group(1))
+
+    def test_every_burst_rejoins_to_the_exact_body(self):
+        for name, body in self.BODIES.items():
+            with self.subTest(name):
+                lines = cccp.render_message_event(msg(body)).split("\n")
+                self.assertGreater(len(lines), 1, "fits the burst budget, so it must arrive as a burst")
+                self.assertRegex(lines[0], rf"^message from=\S+ ts=\S+ to=\S+ chars={len(body)} parts={len(lines)} body=")
+                for i, line in enumerate(lines[1:], 2):
+                    self.assertTrue(line.startswith(f"part {i}/{len(lines)} ts={msg(body)['ts']} body="), line[:60])
+                self.assertEqual("".join(self._body(line) for line in lines), body)
+
+    def test_no_line_exceeds_the_threshold_in_utf16_units(self):
+        for name, body in self.BODIES.items():
+            with self.subTest(name):
+                out = cccp.render_message_event(msg(body))
+                self.assertTrue(out.isascii(), "ensure_ascii keeps chars equal to the Monitor's UTF-16 units")
+                self.assertLessEqual(max(self._units(line) for line in out.split("\n")), cccp.TRUNCATE_THRESHOLD)
+                self.assertLessEqual(sum(self._units(line) + 1 for line in out.split("\n")), cccp.BURST_BUDGET)
+
+    def test_parts_prefer_to_end_at_whitespace(self):
+        lines = cccp.render_message_event(msg(self.BODIES["ascii"])).split("\n")
+        self.assertTrue(all(self._body(line).endswith(" ") for line in lines[:-1]))
+
+    def test_a_short_body_keeps_its_single_line_shape(self):
+        d = msg("just a short note")
+        self.assertEqual(cccp.render_message_event(d), f"message from={d['from']} ts={d['ts']} to={d['to'][0]} body=\"just a short note\"")
+
+    def test_a_body_over_the_budget_falls_back_to_the_preview(self):
+        out = cccp.render_message_event(msg("word " * 1000))
+        self.assertNotIn("\n", out)
+        self.assertIn("truncated=true", out)
+        self.assertEqual(out, cccp.preview_layout(msg("word " * 1000))[0])
+
+    def test_read_ts_continues_from_the_preview_cut_either_way(self):
+        d = msg(self.BODIES["ascii"])
+        line, n = cccp.preview_layout(d)
+        self.assertEqual(cccp.message_read_output(d), f"[…from char {n}]\n{d['body'][n:]}")
+        self.assertEqual(cccp.message_read_output(d, full=True), d["body"])
+
+    def test_emit_event_writes_a_burst_at_once_and_caps_each_line(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(cccp.emit_event("short\n" + "y" * 600, lambda m: None))
+        first, second = out.getvalue().rstrip("\n").split("\n")
+        self.assertEqual(first, "short")
+        self.assertEqual(len(second), cccp.TRUNCATE_THRESHOLD)
+        self.assertTrue(second.endswith(" overflow=true"))
+
+
+class PollBurstBudget(unittest.TestCase):
+    """#68: everything one poll prints lands in one Monitor notification, so the poll's messages share BURST_BUDGET. A second
+    long message that no longer fits takes the one-line preview instead of pushing the notification past the Monitor's cut."""
+
+    ME = "me@h:cc-aaaaaa"
+    A = "a@h:cc-111111"
+
+    def setUp(self):
+        self.data = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.data, True))
+        self.env = _isolated_env(self.data, CCCP_COMRADE_ID=self.ME)
+        self.env.__enter__()
+        self.addCleanup(lambda: self.env.__exit__(None, None, None))
+        self.client = cccp.make_backend(cccp.resolve_config())
+
+    def test_two_long_messages_in_one_poll_share_the_budget(self):
+        wt = cccp.Watchtower(self.client, "", "demo", self.ME, 0)
+        wt.initial_scan()
+        out = []
+        wt._emit = out.append
+        for i, word in enumerate(("first", "second")):
+            rec = {"type": "message", "from": self.A, "ts": cccp.now_iso(), "to": [self.ME], "body": f"{word} " * 300}
+            self.client.append_block(cccp.gazette_path("", "demo", self.A), (json.dumps(rec) + "\n").encode())
+        wt._poll_once()
+        self.assertEqual(len(out), 2)
+        self.assertIn("parts=", out[0], "the first long message fits, and arrives whole")
+        self.assertIn("truncated=true", out[1], "the second would push the poll past the budget, so it falls back")
+        self.assertLessEqual(sum(len(line) + 1 for event in out for line in event.split("\n")), cccp.BURST_BUDGET)
 
 
 class Continuation(unittest.TestCase):
