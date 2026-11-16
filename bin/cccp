@@ -96,6 +96,7 @@ SERVE_ORPHAN_CHECK_SECONDS = 60   # how often a serve-mode watchtower holding no
 SERVE_ARM_GRACE_SECONDS = 10      # how long `cccp join`/`leave` wait for the serve-mode
                                   # watchtower's pid record before failing loud: the
                                   # plugin monitor arms 1-6 s after the skill invoke
+JOIN_READY_TIMEOUT_SECONDS = 60   # how long `cccp join` waits for the cell's `ready` (#60): seeding took ~25 s on azure-blob with 300 gazettes
 IDLE_MAX_SECONDS = 24 * 3600   # cap for the idle backoff - past this, idles fire
                                # at most once a day so a long-silent watchtower
                                # stops forcing Claude to wake and respond
@@ -1876,6 +1877,22 @@ def write_pidfile(slug, me, log_fn):
         log_fn(f"pidfile write failed ({type(e).__name__}: {e})")
 
 
+def mark_pidfile_ready(slug, me, log_fn):
+    """Stamp my pid record `ready` once the cell is up (#60): `cccp join` waits on the stamp, so it returns when the alias map is
+    seeded, not merely requested. Only a record that is still mine is stamped, and it is replaced whole, so the wake path and
+    `cccp status` never read a half-written one."""
+    p = pid_path(slug, me)
+    try:
+        rec = json.loads(p.read_text())
+        if rec.get("pid") != os.getpid():
+            return
+        tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({**rec, "ready": now_iso()}))
+        os.replace(tmp, p)
+    except (OSError, ValueError, AttributeError) as e:
+        log_fn(f"pidfile ready stamp failed ({type(e).__name__}: {e})")
+
+
 DELIVERY_GRACE_SECONDS = 30   # slack for clock skew between a sender's `ts` and my clock: a rare duplicate beats a rare loss
 
 
@@ -2184,6 +2201,7 @@ class Watchtower:
         # the comrades that wrote in the polled days, mine included - not
         # gazette files, which run one per comrade per day.
         store = f" store={self.store}" if self.store else ""
+        mark_pidfile_ready(self.slug, self.me, self._log)   # before the line: once the model reads `ready`, `join` has returned
         self._emit(f"ready {self.me} slug={self.slug} v={cccp_version()}"
                    f"{store} gazettes={comrades}")
         self.log.debug(
@@ -3424,9 +3442,31 @@ def cmd_join(args):
         opts = f"idle={idle}m quiet={','.join(quiet) or 'none'} also={','.join(also) or 'none'}"
         if held:
             print(f"already joined cell {slug!r}; options re-applied ({opts})")
-        else:
-            print(f"join requested for cell {slug!r} ({opts}); the watchtower "
-                  f"confirms with `ready {me} slug={slug} ...`")
+            return
+        await_ready(slug, me, pid, rec["ts"], log)
+        print(f"Joined cell with {opts}, watchtower ready and aliases seeded: {slug!r}")
+
+
+def await_ready(slug, me, serve_pid, requested, log, timeout_s=JOIN_READY_TIMEOUT_SECONDS):
+    """Block until the serve process has the cell up (#60): `join` used to return once the request was in the inbox, while the
+    watchtower was still seeding the alias map, so `cccp aliases` and `--to <alias>` saw an empty map. Returns on the `ready`
+    stamp in the cell's pid record; exits loud when the cell's start failed (a stop record newer than the request) or the serve
+    process died; warns and returns at the timeout, since the cell may yet come up and announce itself with `ready`."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        rec = _load_json_dict(pid_path(slug, me)) or {}
+        if rec.get("pid") == serve_pid and rec.get("ready"):
+            log.debug(f"ev=join_ready slug={_kv(slug)} ready={_kv(rec['ready'])}")
+            return
+        stop = _load_json_dict(last_stop_path(slug, me)) or {}
+        if stop.get("pid") == serve_pid and stop.get("ts", "") >= requested:
+            sys.exit(f"ERROR Join of cell {slug!r} failed, `cccp status {slug}` has more: {stop.get('reason')!r}")
+        if live_watchtower(None, me) != serve_pid:
+            sys.exit(f"ERROR Serve-mode watchtower exited before cell {slug!r} was ready, run `cccp status`: {serve_pid!r}")
+        time.sleep(0.1)
+    log.debug(f"ev=join_ready_timeout slug={_kv(slug)} timeout_s={timeout_s}")
+    print(f"WARN Watchtower not ready after {timeout_s}s, aliases may still be seeding until its `ready` event: {slug!r}",
+          file=sys.stderr)
 
 
 def cmd_leave(args):

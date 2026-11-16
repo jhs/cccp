@@ -2749,6 +2749,7 @@ class ServeLifecycle(unittest.TestCase):
         with mock.patch.object(cccp, "comrade_id", return_value=self.ME), \
              mock.patch.object(cccp, "require_serve", return_value=4242), \
              mock.patch.object(cccp, "inbox_send", return_value=1) as send, \
+             mock.patch.object(cccp, "await_ready"), \
              contextlib.redirect_stdout(io.StringIO()) as out:
             cccp.cmd_join(args)
         self.assertEqual(send.call_args.args[2][0]["also"], [old])
@@ -3220,6 +3221,74 @@ class AliasRecords(unittest.TestCase):
         self._dispatch("Alias: Builder - on the ticket")
         self.assertEqual(self._read().count("from="), 1)
         self.assertEqual(self._read(from_=self.ME).count("from="), 1)
+
+
+class JoinWaitsForReady(unittest.TestCase):
+    """#60: `cccp join` returns once the cell is up - its alias map seeded - not once the request is in the inbox. The watchtower
+    stamps `ready` into the cell's pid record just before its `ready` line; join waits on the stamp, fails loud on a failed start
+    or a dead serve process, and warns at its timeout."""
+
+    ME = "me@h:mmmmmm"
+    SERVE = 4242
+    REQUESTED = "2026-11-16T10:00:00.000000Z"
+
+    def setUp(self):
+        self.data = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.data, True))
+        self.env = _isolated_env(self.data)
+        self.env.__enter__()
+        self.addCleanup(lambda: self.env.__exit__(None, None, None))
+        self.serve_alive = True
+        mock.patch.object(cccp, "live_watchtower", lambda slug, me: self.SERVE if self.serve_alive else None).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def _record(self, path, rec):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(rec))
+
+    def _await(self, timeout_s=5):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            cccp.await_ready("demo", self.ME, self.SERVE, self.REQUESTED, cccp._NULL_LOG, timeout_s=timeout_s)
+        return err.getvalue()
+
+    def test_returns_once_the_serve_process_stamps_ready(self):
+        pid = cccp.pid_path("demo", self.ME)
+        self._record(pid, {"pid": self.SERVE, "started": self.REQUESTED})
+        cccp.threading.Timer(0.3, lambda: self._record(pid, {"pid": self.SERVE, "started": self.REQUESTED, "ready": "t"})).start()
+        start = cccp.time.monotonic()
+        self.assertEqual(self._await(), "")
+        self.assertGreaterEqual(cccp.time.monotonic() - start, 0.3, "join must not return before the stamp")
+
+    def test_a_predecessors_ready_stamp_does_not_count(self):
+        self._record(cccp.pid_path("demo", self.ME), {"pid": 1, "started": "t", "ready": "t"})
+        self.assertIn("WARN Watchtower not ready after 0.3s", self._await(timeout_s=0.3))
+
+    def test_a_failed_start_exits_loud_with_its_reason(self):
+        self._record(cccp.last_stop_path("demo", self.ME), {"ts": "2026-11-16T10:00:01.000000Z", "reason": "crash_BlobError",
+                                                           "pid": self.SERVE})
+        with self.assertRaises(SystemExit) as cm:
+            self._await()
+        self.assertIn("'crash_BlobError'", str(cm.exception))
+
+    def test_a_stop_record_from_before_the_request_is_not_a_failure(self):
+        self._record(cccp.last_stop_path("demo", self.ME), {"ts": "2026-11-16T09:00:00.000000Z", "reason": "leave", "pid": self.SERVE})
+        self._record(cccp.pid_path("demo", self.ME), {"pid": self.SERVE, "started": "t", "ready": "t"})
+        self.assertEqual(self._await(), "")
+
+    def test_a_dead_serve_process_exits_loud(self):
+        self.serve_alive = False
+        with self.assertRaises(SystemExit) as cm:
+            self._await()
+        self.assertIn("exited before cell 'demo' was ready", str(cm.exception))
+
+    def test_a_serve_join_stamps_its_cell_before_the_ready_line(self):
+        lines = []
+        mock.patch.object(cccp, "emit_event", lambda line, log_fn: lines.append((line, cccp.pid_path("a", self.ME).read_text())) or True).start()
+        cccp.Serve(_FakeBlobClient(), _serve_cfg(), self.ME)._apply_inbox({"ev": "join", "slug": "a"})
+        ready_line, record_then = next((l, r) for l, r in lines if l.startswith(f"ready {self.ME} slug=a "))
+        self.assertEqual(json.loads(record_then)["pid"], os.getpid())
+        self.assertIn("ready", json.loads(record_then), "the stamp must already be there when the model reads `ready`")
 
 
 class DeliverySince(unittest.TestCase):

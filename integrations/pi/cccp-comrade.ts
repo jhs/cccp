@@ -189,6 +189,9 @@ type Tower = {
 	/** The caller's `also` ids, for the same reason: a re-armed watchtower must keep hearing a predecessor's id (#52). */
 	also?: string[];
 	stderrTail: string[];
+	/** Settles on the watchtower's `ready` line, or on its death before one (#60): cccp_join awaits it, so a join returns with
+	 *  the alias map seeded instead of leaving `ready` to arrive as a followUp after the model's next long turn. */
+	ready: Promise<"ready" | "exited">;
 	/** Set when a session switch kills this watchtower. Its last lines and its death arrive after the next session
 	 *  has started, and belong to the one that ended: without this they read as a fresh "you are deaf" alarm. */
 	released?: boolean;
@@ -230,6 +233,8 @@ type Stash = {
 
 /** Namespaced because `globalThis` is shared with the whole Pi runtime and every other extension. */
 const STASH_KEY = "__cccpComradeStash";
+/** How long cccp_join waits for the watchtower's `ready` (#60) — `cccp join`'s JOIN_READY_TIMEOUT_SECONDS, for the same reason. */
+const JOIN_READY_TIMEOUT_MS = 60_000;
 
 function getStash(): Stash {
 	const g = globalThis as Record<string, unknown>;
@@ -512,9 +517,18 @@ export default function (pi: ExtensionAPI) {
 				return { content: [{ type: "text" as const, text: `Cannot join cell '${cell}': ${res.problem}. Tell the user; joining needs a corrected environment.` }], details: { cell } };
 			}
 			log("INFO", `Join cell ${cell} as comrade: ${process.env.CCCP_COMRADE_ID}`);
-			armWatchtower(cell, params.idle_minutes, params.also);
+			const { ready } = armWatchtower(cell, params.idle_minutes, params.also);
+			let timer: NodeJS.Timeout | undefined;
+			const how = await Promise.race([ready, new Promise<"timeout">((resolve) => (timer = setTimeout(() => resolve("timeout"), JOIN_READY_TIMEOUT_MS)))]);
+			clearTimeout(timer);
+			log(how === "ready" ? "INFO" : "WARN", `Cell ${cell} watchtower start result: ${JSON.stringify(how)}`);
+			const status = {
+				ready: "The watchtower is ready and the cell's aliases are seeded; cell events arrive automatically from now on.",
+				timeout: `The watchtower is not ready after ${JOIN_READY_TIMEOUT_MS / 1000}s; aliases may still be seeding until its ready event arrives.`,
+				exited: `The watchtower exited before it was ready, so you are NOT receiving this cell's events; \`cccp status ${cell}\` says why. Tell the user.`,
+			}[how];
 			return {
-				content: [{ type: "text" as const, text: `Joined cell '${cell}' as ${process.env.CCCP_COMRADE_ID}. The ready event confirms the listener; cell events arrive automatically from now on.` }],
+				content: [{ type: "text" as const, text: `Joined cell '${cell}' as ${process.env.CCCP_COMRADE_ID}. ${status}` }],
 				// The idle setting and --also ids ride in the session so a re-arm after a hard death restores them (see joinedCells).
 				details: { cell, idleMinutes: params.idle_minutes, also: params.also },
 			};
@@ -645,11 +659,16 @@ export default function (pi: ExtensionAPI) {
 	 *  Nothing attached here may capture `pi`. The readers outlive every extension instance, so they route
 	 *  through `emit` and the stash's sink instead — that indirection IS the #33 guard, and it is what makes
 	 *  a reload survivable without detaching and re-attaching anything. */
-	function armWatchtower(cell: string, idleMinutes?: number, also?: string[]): void {
-		const tower: Tower = { proc: spawn(CCCP, watchtowerArgs(cell, idleMinutes, also), { stdio: ["ignore", "pipe", "pipe"] }), idleMinutes, also, stderrTail: [] };
+	function armWatchtower(cell: string, idleMinutes?: number, also?: string[]): Tower {
+		let settle!: (how: "ready" | "exited") => void;
+		const ready = new Promise<"ready" | "exited">((resolve) => (settle = resolve));
+		const tower: Tower = { proc: spawn(CCCP, watchtowerArgs(cell, idleMinutes, also), { stdio: ["ignore", "pipe", "pipe"] }), idleMinutes, also, stderrTail: [], ready };
 		const proc = tower.proc;
 		stash.towers.set(cell, tower);
+		proc.on("error", () => settle("exited"));
+		proc.on("exit", () => settle("exited"));
 		readline.createInterface({ input: proc.stdout! }).on("line", (line) => {
+			if (line.startsWith("ready ")) settle("ready");
 			if (tower.released) {
 				log("INFO", `Drop cell ${cell} line from a watchtower released at a session switch: ${line}`);
 				return;
@@ -701,6 +720,7 @@ export default function (pi: ExtensionAPI) {
 				triggerTurn: true,
 			});
 		});
+		return tower;
 	}
 	pi.registerTool({
 		name: "cccp_dispatch",
