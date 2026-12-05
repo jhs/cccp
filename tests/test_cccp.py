@@ -3683,5 +3683,36 @@ class MonitorsManifest(unittest.TestCase):
             self.assertNotIn("user_config", m["command"])
 
 
+class ParseTs(unittest.TestCase):
+    """#71: every cccp timestamp ends in `Z`, which `fromisoformat` accepts only from Python 3.11. On 3.10 each one parsed as None,
+    so a seat could send but its watchtower never delivered. These hold on every Python cccp runs under."""
+
+    UTC = cccp.timezone.utc
+
+    def test_its_own_timestamps_parse(self):
+        now = cccp.datetime.now(self.UTC)
+        when = cccp.parse_ts(now.strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
+        self.assertEqual(when, now)
+        self.assertIsNotNone(cccp.parse_ts(cccp.now_iso()))
+
+    def test_z_means_utc(self):
+        self.assertEqual(cccp.parse_ts("2026-12-01T18:33:10Z"), cccp.datetime(2026, 12, 1, 18, 33, 10, tzinfo=self.UTC))
+        self.assertEqual(cccp.parse_ts("2026-12-01T18:33:10.641607z"), cccp.parse_ts("2026-12-01T18:33:10.641607+00:00"))
+
+    def test_other_forms_keep_their_meaning(self):
+        self.assertEqual(cccp.parse_ts("2026-12-01T18:33:10"), cccp.datetime(2026, 12, 1, 18, 33, 10, tzinfo=self.UTC))
+        self.assertEqual(cccp.parse_ts("2026-12-01T20:33:10+02:00"), cccp.datetime(2026, 12, 1, 18, 33, 10, tzinfo=self.UTC))
+        for bad in (None, "", "Z", "yesterday", 12345):
+            self.assertIsNone(cccp.parse_ts(bad), bad)
+
+    def test_read_since_takes_the_form_its_help_shows(self):
+        self.assertEqual(cccp._since_arg("2026-01-02T03:04:05Z"), cccp.datetime(2026, 1, 2, 3, 4, 5, tzinfo=self.UTC))
+
+    def test_delivery_since_fails_loud_on_a_bad_armed_time(self):
+        with tempfile.TemporaryDirectory() as data, _isolated_env(data, CCCP_COMRADE_ID="me@h:cc-aaaaaa"):
+            with self.assertRaisesRegex(ValueError, "Unparseable armed timestamp"):
+                cccp.delivery_since("demo", "me@h:cc-aaaaaa", "not a time")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

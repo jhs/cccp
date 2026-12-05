@@ -1946,6 +1946,8 @@ def delivery_since(slug, me, armed):
       whole session, so the outage is lost instead, and `cccp read` shows it.
     The caller's poll only lists yesterday through tomorrow, which caps how far back a rejoin can reach."""
     since = parse_ts(armed)
+    if since is None:
+        raise ValueError(f"Unparseable armed timestamp: {armed!r}")
     if not pid_path(slug, me).exists():
         try:
             since = parse_ts(json.loads(last_stop_path(slug, me).read_text())["ts"]) or since
@@ -3636,7 +3638,10 @@ def cmd_status(args):
 
 
 def parse_ts(value):
-    """An ISO 8601 timestamp as an aware datetime (UTC when it names no zone), or None if it is not one."""
+    """An ISO 8601 timestamp as an aware datetime (UTC when it names no zone), or None if it is not one. A trailing `Z`, as every
+    cccp timestamp has, becomes `+00:00` first: `fromisoformat` accepts `Z` only from Python 3.11, so 3.10 rejected them all (#71)."""
+    if isinstance(value, str) and value[-1:] in ("Z", "z"):
+        value = value[:-1] + "+00:00"
     try:
         when = datetime.fromisoformat(value)
     except (TypeError, ValueError):
