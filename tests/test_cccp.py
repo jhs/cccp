@@ -17,7 +17,10 @@ import json
 import os
 import re
 import signal
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -2118,6 +2121,49 @@ class WatchtowerStatus(unittest.TestCase):
         state, detail = cccp.watchtower_status(self.SLUG, self.ME)
         self.assertEqual(state, "stopped")
         self.assertIn("reason=crash_RuntimeError", detail)
+
+
+class StatusOfALongArgv(unittest.TestCase):
+    """#73: ps cuts its output at $COLUMNS unless told not to, which chopped the trailing `-- <owner>` tag off a long watchtower
+    argv, so `cccp status` called a live watchtower stale. This runs a real process whose argv is far wider than the terminal."""
+
+    SLUG, ME = "demo", "me@h:cc-aaaaaa"
+
+    def setUp(self):
+        self.data = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.data, True))
+        self.env = _isolated_env(self.data)
+        self.env.__enter__()
+        self.addCleanup(lambda: self.env.__exit__(None, None, None))
+        script = "/" + "long-plugin-path/" * 12 + "bin/cccp"
+        self.argv = [sys.executable, "-c", "import time; time.sleep(60)", script, "watchtower", self.SLUG, "--", self.ME]
+        self.proc = subprocess.Popen(self.argv)
+        self.addCleanup(self.proc.wait)
+        self.addCleanup(self.proc.kill)
+        os.environ["COLUMNS"] = "80"
+        self.addCleanup(os.environ.pop, "COLUMNS", None)
+
+    def _argv_seen(self):
+        """ps reports the argv once the child has exec'd; poll briefly for that."""
+        for _ in range(50):
+            argv = cccp.process_argv(self.proc.pid)
+            if argv and "cccp watchtower" in argv:
+                return argv
+            time.sleep(0.02)
+        return argv
+
+    def test_process_argv_is_never_cut_at_the_terminal_width(self):
+        argv = self._argv_seen()
+        self.assertGreater(len(argv), 80)
+        self.assertTrue(argv.endswith(f"-- {self.ME}"), argv)
+
+    def test_status_says_alive(self):
+        self._argv_seen()
+        path = cccp.pid_path(self.SLUG, self.ME)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"pid": self.proc.pid, "started": cccp.now_iso()}))
+        state, detail = cccp.watchtower_status(self.SLUG, self.ME)
+        self.assertEqual(state, "alive", detail)
 
 
 class WakeHandlerArmedBeforeStartup(unittest.TestCase):

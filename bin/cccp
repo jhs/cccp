@@ -1489,10 +1489,12 @@ def cells_path(me):
 
 def process_argv(pid):
     """The command line of a live process, or None when no such process. Uses ps
-    (portable across Linux and macOS; /proc is not)."""
+    (portable across Linux and macOS; /proc is not). `-ww` lifts ps's width limit: without it ps cuts the line at $COLUMNS, which
+    chops the trailing owner tag off a long watchtower argv and makes a live watchtower look stale (#73). Short flags only, since
+    macOS ps has no long forms."""
     if not isinstance(pid, int) or pid <= 0:
         return None
-    r = subprocess.run(["ps", "-o", "args=", "-p", str(pid)],
+    r = subprocess.run(["ps", "-ww", "-o", "args=", "-p", str(pid)],
                        capture_output=True, text=True)
     if r.returncode != 0:
         return None
