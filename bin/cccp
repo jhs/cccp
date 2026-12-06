@@ -3194,7 +3194,8 @@ def telemetry_version_segment():
     other's snapshots. FOUR programs derive this from the same file by the same
     rule - bin/cccp-statusline (the Claude Code writer), integrations/pi/
     telemetry.ts (the Pi writer), bin/claude-tokens (the reader) and this one -
-    major digits before the first dot, the PRESENCE of .git means inline. All
+    major digits before the first dot, the PRESENCE of .git means inline unless
+    HEAD is exactly the tag v<version> (a clone of a release, #76). All
     four must stay identical: a divergence strands the reader silently, which is
     exactly #14's failure.
 
@@ -3202,14 +3203,29 @@ def telemetry_version_segment():
     reads one as a release install (#41). tests/test_cccp.py
     TelemetryVersionSegment asserts all four agree, in both .git shapes."""
     root = plugin_root()
-    if (root / ".git").exists():
-        return "inline"
     try:
-        raw = json.loads((root / ".claude-plugin" / "plugin.json").read_text())
-        m = re.match(r"(\d+)\.", str(raw.get("version", "")))
-        return f"v{m.group(1)}" if m else "unknown"
+        version = str(json.loads((root / ".claude-plugin" / "plugin.json").read_text()).get("version", ""))
     except (OSError, ValueError):
-        return "unknown"
+        version = None
+    if (root / ".git").exists() and not _at_release_tag(root, version):
+        return "inline"
+    m = re.match(r"(\d+)\.", version or "")
+    return f"v{m.group(1)}" if m else "unknown"
+
+
+def _at_release_tag(root, version):
+    """Whether this checkout's HEAD is exactly the tag `v<version>` its own plugin.json names: a clone of a
+    release, which writes and reads where the plugin cache does (#76). Anything git cannot confirm - no git, no
+    tag, a commit past it - is a checkout."""
+    if not version:
+        return False
+    tag = f"v{version}"
+    try:
+        r = subprocess.run(["git", "-C", str(root), "tag", "--points-at", "HEAD", "--list", tag],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.stdout.strip() == tag
 
 
 def _ds_detect(plugin_data):

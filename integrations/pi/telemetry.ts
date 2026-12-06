@@ -18,6 +18,7 @@
  * user's home directory. Loading this extension for the session's own context self-awareness is one consent;
  * leaving files on disk for other processes to read is another.
  */
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -40,18 +41,41 @@ export function enabled(): boolean {
  * (whose version is whatever the branch says, not a release).
  *
  * The FOURTH implementation of one rule — bin/cccp-statusline, bin/claude-tokens and bin/cccp hold the others,
- * and tests/test_cccp.py TelemetryVersionSegment asserts all four agree. Major digits before the first dot, a
- * .git directory means inline. A divergence strands the reader silently, which is exactly jhs/cccp#14.
+ * and tests/test_cccp.py TelemetryVersionSegment asserts all four agree. Major digits before the first dot, the
+ * presence of .git means inline unless HEAD is exactly the tag v<version>: a clone of a release shares v<major>/
+ * with the plugin cache (#76). A divergence strands the reader silently, which is exactly jhs/cccp#14.
+ *
+ * Computed once: write() asks on every turn, and the answer costs a git process.
  */
+let segment: string | undefined;
+
 export function versionSegment(): string {
+	segment ??= computeVersionSegment();
+	return segment;
+}
+
+function computeVersionSegment(): string {
 	const root = path.resolve(HERE, "..", "..");
-	if (fs.existsSync(path.join(root, ".git"))) return "inline";
+	let version: string | undefined;
 	try {
-		const raw = JSON.parse(fs.readFileSync(path.join(root, ".claude-plugin", "plugin.json"), "utf8"));
-		const major = /^(\d+)\./.exec(String(raw?.version ?? ""));
-		return major ? `v${major[1]}` : "unknown";
+		version = String(JSON.parse(fs.readFileSync(path.join(root, ".claude-plugin", "plugin.json"), "utf8"))?.version ?? "");
 	} catch {
-		return "unknown";
+		version = undefined;
+	}
+	if (fs.existsSync(path.join(root, ".git")) && !atReleaseTag(root, version)) return "inline";
+	const major = /^(\d+)\./.exec(version ?? "");
+	return major ? `v${major[1]}` : "unknown";
+}
+
+/** Whether HEAD is exactly the tag `v<version>`. Anything git cannot confirm is a checkout. */
+function atReleaseTag(root: string, version: string | undefined): boolean {
+	if (!version) return false;
+	const tag = `v${version}`;
+	try {
+		const out = execFileSync("git", ["-C", root, "tag", "--points-at", "HEAD", "--list", tag], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 10_000 });
+		return out.trim() === tag;
+	} catch {
+		return false;
 	}
 }
 

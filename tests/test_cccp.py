@@ -1203,10 +1203,12 @@ class TelemetryVersionSegment(unittest.TestCase):
 
     BINS = ("cccp", "cccp-statusline", "claude-tokens")
 
-    def _root(self, version, git=False, worktree=False):
+    def _root(self, version, git=False, worktree=False, tag=None, annotated=False, past_tag=False):
         """A fake plugin root. `git` gives it a .git DIRECTORY (an ordinary
         checkout); `worktree` gives it a .git FILE, which is what git actually
-        leaves in a worktree - the shape that separated the four (#41)."""
+        leaves in a worktree - the shape that separated the four (#41). `tag`
+        makes it a real repository with HEAD tagged so, which is what `git clone
+        --branch <tag>` leaves (#76); `past_tag` adds a commit after the tag."""
         import shutil
         root = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: shutil.rmtree(root, True))
@@ -1222,6 +1224,15 @@ class TelemetryVersionSegment(unittest.TestCase):
         if worktree:
             (root / ".git").write_text(
                 "gitdir: /somewhere/.git/worktrees/fake\n")
+        if tag:
+            import subprocess
+            git = ["git", "-C", str(root), "-c", "user.name=test", "-c", "user.email=test@example.invalid",
+                   "-c", "commit.gpgSign=false", "-c", "tag.gpgSign=false"]
+            subprocess.run(git + ["init", "--quiet"], check=True)
+            subprocess.run(git + ["commit", "--quiet", "--allow-empty", "--message=release"], check=True)
+            subprocess.run(git + ["tag"] + (["--annotate", "--message=release"] if annotated else []) + [tag], check=True)
+            if past_tag:
+                subprocess.run(git + ["commit", "--quiet", "--allow-empty", "--message=after"], check=True)
         return root
 
     def _pi_segment(self, root):
@@ -1294,6 +1305,19 @@ class TelemetryVersionSegment(unittest.TestCase):
         until three comrades happened to work in three of them at once."""
         self._assert_all_agree(self._root("3.0.0", worktree=True), "inline",
                                "worktree")
+
+    def test_tagged_clone_is_a_release_in_all_four(self):
+        """A clone of a release tag is the release, so it shares v<major>/ with
+        the plugin cache. As inline/ it stranded the plugin's claude-tokens
+        watching a Pi session installed by `git clone --branch` (#76)."""
+        for annotated in (False, True):
+            self._assert_all_agree(self._root("3.0.0", tag="v3.0.0", annotated=annotated), "v3",
+                                   f"tagged clone (annotated={annotated})")
+
+    def test_checkout_off_its_release_tag_is_inline_in_all_four(self):
+        """Only the tag plugin.json names, and only at HEAD, makes a release."""
+        self._assert_all_agree(self._root("3.0.0", tag="v3.0.0", past_tag=True), "inline", "commit past the tag")
+        self._assert_all_agree(self._root("3.0.0", tag="v2.9.0"), "inline", "another version's tag")
 
     def test_unparseable_version_agrees_on_unknown(self):
         self._assert_all_agree(self._root("not-a-version"), "unknown",

@@ -40,7 +40,8 @@ input=$(cat)
 # version segment above it is not: claude-tokens (the reader), cccp (setup
 # detection) and integrations/pi/telemetry.ts (the Pi writer) derive it from the
 # same plugin.json by the same rule (major digits before the first dot, the
-# PRESENCE of .git means inline), and all four must stay identical. A divergence
+# PRESENCE of .git means inline unless HEAD is exactly the tag v<version>), and
+# all four must stay identical. A divergence
 # silently strands the reader, which is exactly the failure jhs/cccp#14 was.
 # tests/test_cccp.py TelemetryVersionSegment asserts all four agree.
 #
@@ -49,17 +50,20 @@ input=$(cat)
 # snapshots under telemetry/v<major>/ while every reader looks in inline/ (#41).
 # The other three implementations of this rule all test existence, not shape -
 # Python's Path.exists() and Node's fs.existsSync() are both true for that file.
+#
+# A clone of a release - HEAD exactly the tag v<version> its own plugin.json
+# names - is a release install, not a checkout: it must share v<major>/ with the
+# plugin cache, which has no .git (#76). Whatever git cannot confirm is inline.
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-if [[ -e "$root/.git" ]]; then
+version=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+    "$root/.claude-plugin/plugin.json" 2>/dev/null | head -1)
+if [[ -e "$root/.git" ]] && { [[ -z "$version" ]] ||
+        [[ $(git -C "$root" tag --points-at HEAD --list "v$version" 2>/dev/null) != "v$version" ]]; }; then
     version_segment="inline"
+elif [[ "$version" =~ ^([0-9]+)\. ]]; then
+    version_segment="v${BASH_REMATCH[1]}"
 else
-    major=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([0-9][0-9]*\)\..*/\1/p' \
-        "$root/.claude-plugin/plugin.json" 2>/dev/null | head -1)
-    if [[ -n "$major" ]]; then
-        version_segment="v$major"
-    else
-        version_segment="unknown"
-    fi
+    version_segment="unknown"
 fi
 tele_dir="$data_dir/telemetry/$version_segment/claude-code"
 

@@ -37,11 +37,18 @@ same `plugin.json` by the same rule: major digits before the first dot, and the
 **presence** of `.git` means `inline`. A divergence strands the reader silently,
 which is exactly the failure of #14.
 
+One exception: a checkout whose HEAD is exactly the tag `v<version>` its own
+`plugin.json` names is a clone of a release, so it gets `v<major>` like the
+plugin cache it must share with. Otherwise a Pi integration installed by `git
+clone --branch v<version>` writes `inline/` while the plugin's `claude-tokens`
+reads `v<major>/`, and watches nothing (#76). Whatever git cannot confirm -- no
+git, no tag, a commit past it -- stays `inline`.
+
 Presence, not shape. In a git worktree `.git` is a *file* holding `gitdir:
 <path>`, not a directory, so a directory test reads a worktree as a release
 install and files snapshots where no reader looks -- #41.
 `tests/test_cccp.py::TelemetryVersionSegment` runs all four against one fake
-plugin root, in both `.git` shapes, and asserts they agree.
+plugin root, in both `.git` shapes and as a tagged clone, and asserts they agree.
 
 ## Required fields
 
