@@ -381,7 +381,7 @@ class HeadTailMarkdown implements Component {
 
 	render(width: number): string[] {
 		const lines = this.markdown.render(width);
-		if (lines.length <= 7) return lines;
+		if (lines.length <= 7) return [...lines]; // a copy: pi-tui 1.8 returns readonly string[]
 		const omitted = lines.length - 6;
 		return [
 			...lines.slice(0, 3),
