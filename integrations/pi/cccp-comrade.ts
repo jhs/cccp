@@ -758,7 +758,7 @@ export default function (pi: ExtensionAPI) {
 			log("INFO", `Dispatch to cell ${params.cell}: ${JSON.stringify(params.to ?? ["*"])}`);
 			const output = await new Promise<string>((resolve, reject) => {
 				const child = execFile(CCCP, args, { timeout: 60_000 }, (err, stdout, stderr) => {
-					if (err) reject(new Error(`cccp dispatch failed: ${err.message}\n${stderr}`));
+					if (err) reject(new Error(`cccp dispatch failed: ${err.message}`)); // execFile's message already ends with stderr
 					else resolve(`${stdout}${stderr}`.trim());
 				});
 				child.stdin?.write(params.message);
