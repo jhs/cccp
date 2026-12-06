@@ -1738,6 +1738,11 @@ def is_comrade_id(s):
     return "@" in s and ":" in s
 
 
+# The shape comrade_id() and the Pi extension produce: user@host:<harness>-<6 hex>. is_comrade_id() only tells an id from an alias; this is what a well-formed one looks like (#65). CCCP_COMRADE_ID
+# can set any id at all, so a seat outside this shape is still addressable once it has written to the cell (check_recipients).
+COMRADE_ID_SHAPE = re.compile(r"[^@:\s]+@[^@:\s]+:(?:cc|pi)-[0-9a-f]{6}")
+
+
 def also_ids(values):
     """`--also` (#52): the extra comrade ids a cell's watchtower delivers for - a
     retired predecessor's, so a late raw-id send still reaches its successor. Ids
@@ -1877,6 +1882,31 @@ def resolve_targets(slug, tokens):
                      f"{', '.join(sorted(amap.values())) or '(none)'}")
         out.append(cid)
     return out
+
+
+def check_recipients(client, cfg, slug, me, tokens, strict=False):
+    """Refuse to send to a raw `--to` id that can only be a mistake, and say so loudly when one may reach nobody (#65). A typo'd id was a silent drop: the wire takes any string, and nothing on it says
+    whether a seat by that id exists.
+
+    Only raw ids are checked: an alias resolves from the map, which only learns ids from their gazettes. Registration is a gazette, so the test is whether the id has ever written to the cell. That
+    costs a LIST: first the recent days a `read` lists, then every day only when an id is still missing. An id outside COMRADE_ID_SHAPE that has written is a deliberate CCCP_COMRADE_ID seat, and
+    passes. One that has not is a typo, and exits before anything is sent. A well-formed id that has not written may be a seat that joined but never spoke, or one about to join, so it warns, unless
+    `strict` makes that an exit too."""
+    ids = list(dict.fromkeys(t for t in tokens if is_comrade_id(t) and t != me))
+    if not ids:
+        return
+    prefix = cfg["PREFIX"]
+    seen = {g["comrade"] for g in cell_gazettes(client, prefix, slug, gazette_days(window_start(cfg["ACTIVE_HOURS"]))).values()}
+    if not seen.issuperset(ids):
+        seen.update(cell_roster(client, prefix, slug))
+    unseen = [i for i in ids if i not in seen]
+    malformed = [i for i in unseen if not COMRADE_ID_SHAPE.fullmatch(i)]
+    if malformed:
+        sys.exit(f"ERROR Bad comrade id in --to, want user@host:cc-<6 hex> or user@host:pi-<6 hex>, or an alias; nothing sent: {', '.join(map(repr, malformed))}")
+    if unseen and strict:
+        sys.exit(f"ERROR No comrade by this id has written to cell {slug!r}, and --strict is set; nothing sent: {', '.join(map(repr, unseen))}")
+    for cid in unseen:
+        print(f"WARN No comrade by this id has written to cell {slug!r}; sending anyway, but it reaches nobody if the id is a typo or the seat never joins: {cid!r}", file=sys.stderr)
 
 
 def emit_event(line, log_fn):
@@ -3360,6 +3390,7 @@ def cmd_dispatch(args):
                     sys.exit(f"error: --deadline {args.deadline!r} is not a duration "
                              f"(e.g. 180s, 10m, 3h30m) or 'none'")
         to = resolve_targets(slug, args.to)
+        check_recipients(client, cfg, slug, me, args.to, args.strict)
         sent = None
         if args.body is not None:
             body = read_dispatch_body(args.body)
@@ -3770,8 +3801,9 @@ def cmd_publish(args):
     log = setup_logging(cfg, slug, me, sys.argv)
     client.log = log
     with subcommand_footer(log):
-        # Before the upload: a bad alias must not leave a blob announced to nobody.
+        # Before the upload: a bad alias or id must not leave a blob announced to nobody.
         to = resolve_targets(slug, args.to)
+        check_recipients(client, cfg, slug, me, args.to, args.strict)
         src = Path(os.path.abspath(os.path.expanduser(args.path)))
         if not src.is_file():
             sys.exit(f"error: not a regular file: {src}")
@@ -4393,6 +4425,8 @@ def build_parser():
                            "on a cadence always has a live timer. On-time replies "
                            "re-arm it quietly; silence alerts every DURATION until "
                            "they report or you pass --deadline none.")
+    disp.add_argument("--strict", action="store_true",
+                      help="Fail, sending nothing, when a --to comrade id has never written to the cell. Without it that is a warning on stderr, and the send goes ahead.")
     disp.add_argument("body", nargs="?", help="Message text, or `-` to read the body from "
                                    "stdin verbatim (heredoc-friendly).")
     disp.set_defaults(func=cmd_dispatch)
@@ -4515,6 +4549,8 @@ def build_parser():
     pub.add_argument("cell", help="Cell slug.")
     pub.add_argument("--to", action="append", default=[], metavar="COMRADE",
                      help="Repeatable. Comrade id or alias; omit for broadcast.")
+    pub.add_argument("--strict", action="store_true",
+                     help="Fail, uploading nothing, when a --to comrade id has never written to the cell. Without it that is a warning on stderr, and the publish goes ahead.")
     pub.add_argument("path", help="Path of the file to publish.")
     pub.set_defaults(func=cmd_publish)
 

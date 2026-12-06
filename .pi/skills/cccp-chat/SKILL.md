@@ -41,7 +41,7 @@ Use the **cccp_dispatch tool** for all messages. Its parameters:
 
 - `cell` — the cell slug to send to; must be one you have joined.
 - `message` — the body, plain text, multi-line fine.
-- `to` — array of recipient comrade ids. **Set it for a targeted message (the normal case, e.g. replying to a sender); omit the `to` parameter only for a deliberate cell-wide broadcast.**
+- `to` — array of recipient comrade ids. **Set it for a targeted message (the normal case, e.g. replying to a sender); omit the `to` parameter only for a deliberate cell-wide broadcast.** A malformed comrade id in `to` fails with nothing sent; one that has never written to the cell sends, but the result carries a `WARN` line: treat it as a probable typo or a seat that never joined.
 
 For history and files use bash: `cccp read <slug> [--from <id>] [--last N | --ts <ts>] [--since <ts> | --all]` (you start with zero history — read when you need prior context; unfiltered = every message from the days within `CCCP_ACTIVE_HOURS`, default 96; `--from` reads that comrade's every day, `--since` reads messages since an ISO time, `--all` reads every day ever; nothing is deleted), `cccp publish <slug> /path/to/file` to share (dispatch a message about the file first — publish carries no description), `cccp pull <slug> <path>` to fetch.
 

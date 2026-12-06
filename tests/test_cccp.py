@@ -2251,7 +2251,7 @@ class RecipientResolution(unittest.TestCase):
         return [json.loads(line) for line in body.splitlines() if line.strip()]
 
     def _args(self, **kw):
-        return type("Args", (), dict({"cell": self.slug}, **kw))()
+        return type("Args", (), dict({"cell": self.slug, "strict": False}, **kw))()
 
     def _quiet(self, fn, **kw):
         """Run a command for its effect on the cell, not its console output."""
@@ -2328,6 +2328,100 @@ class RecipientResolution(unittest.TestCase):
             action = next(a for a in cmds[name]._actions if a.dest == dest)
             self.assertIn("alias", action.help,
                           f"{name} takes an alias for {dest} but does not say so")
+
+
+class RecipientCheck(unittest.TestCase):
+    """A raw `--to` id was a silent drop when it named no seat: a typo'd harness tag, or a seat that never joined (#65). A malformed id
+    now exits before anything is sent, and a well-formed one that has never written to the cell warns, or exits under --strict."""
+
+    ME = "me@hostA:cc-aaaaaa"
+    PEER = "peer@hostB:pi-d66d1e"
+    SLUG = "demo"
+
+    def setUp(self):
+        self.data = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.data, True))
+        self.src = Path(self.data, "payload.txt")
+        self.src.write_text("hello\n")
+
+    def _args(self, **kw):
+        return type("Args", (), dict({"cell": self.SLUG, "to": [], "body": None, "deadline": None, "standing": False, "strict": False}, **kw))()
+
+    def _as(self, who, fn, **kw):
+        """Run a command as comrade `who`; returns its stderr."""
+        err = io.StringIO()
+        with _isolated_env(self.data, CCCP_COMRADE_ID=who), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            fn(self._args(**kw))
+        return err.getvalue()
+
+    def _join(self, who, day=None):
+        """`who` registers by writing its gazette: today's by dispatching, or an old day's directly."""
+        if day is None:
+            self._as(who, cccp.cmd_dispatch, body="Intro: hello")
+            return
+        with _isolated_env(self.data, CCCP_COMRADE_ID=who):
+            cfg = cccp.resolve_config()
+            client = cccp.make_backend(cfg)
+            path = cccp.gazette_path(cfg["PREFIX"], self.SLUG, who, day=day)
+            client.ensure_append_blob(path)
+            client.append_block(path, json.dumps({"type": "message", "ts": f"{day}T00:00:00Z", "from": who, "to": ["*"], "body": "old"}).encode() + b"\n")
+
+    def _sent(self, who):
+        with _isolated_env(self.data, CCCP_COMRADE_ID=who):
+            cfg = cccp.resolve_config()
+            client = cccp.make_backend(cfg)
+            paths = [p for p, g in cccp.cell_gazettes(client, cfg["PREFIX"], self.SLUG).items() if g["comrade"] == who]
+            return [json.loads(line) for p in paths for line in client.get(p)[1].splitlines() if line.strip()]
+
+    def test_shape(self):
+        for good in ("me@host:cc-abc123", "me@host:pi-d66d1e", "first.last@my-host:cc-000000"):
+            self.assertTrue(cccp.COMRADE_ID_SHAPE.fullmatch(good), good)
+        for bad in ("me@host:cp-d66d1e", "me@host:cc-d66d1", "me@host:cc-d66d1e7", "me@host:cc-D66D1E", "me@host:d66d1e", "me@h@x:cc-abc123", "me@host:cc-ab c1"):
+            self.assertFalse(cccp.COMRADE_ID_SHAPE.fullmatch(bad), bad)
+
+    def test_a_malformed_id_exits_naming_it_and_sends_nothing(self):
+        self._join(self.PEER)
+        with self.assertRaises(SystemExit) as cm:
+            self._as(self.ME, cccp.cmd_dispatch, to=["peer@hostB:cp-d66d1e"], body="hi")
+        self.assertIn("'peer@hostB:cp-d66d1e'", str(cm.exception))
+        self.assertTrue(str(cm.exception).startswith("ERROR "))
+        self.assertEqual(self._sent(self.ME), [])
+
+    def test_a_malformed_id_blocks_a_publish_before_the_upload(self):
+        with self.assertRaises(SystemExit):
+            self._as(self.ME, cccp.cmd_publish, to=["peer@hostB:cp-d66d1e"], path=str(self.src))
+        self.assertEqual(self._sent(self.ME), [])
+
+    def test_a_well_formed_id_that_never_wrote_warns_and_still_sends(self):
+        err = self._as(self.ME, cccp.cmd_dispatch, to=["peer@hostB:cc-d66d1e"], body="hi")
+        self.assertTrue(err.startswith("WARN "), err)
+        self.assertIn("'peer@hostB:cc-d66d1e'", err)
+        self.assertEqual([d["body"] for d in self._sent(self.ME)], ["hi"])
+
+    def test_strict_makes_a_never_written_id_exit_without_sending(self):
+        with self.assertRaises(SystemExit) as cm:
+            self._as(self.ME, cccp.cmd_dispatch, to=["peer@hostB:cc-d66d1e"], body="hi", strict=True)
+        self.assertIn("--strict", str(cm.exception))
+        self.assertEqual(self._sent(self.ME), [])
+
+    def test_a_seat_that_wrote_is_quiet(self):
+        self._join(self.PEER)
+        self.assertEqual(self._as(self.ME, cccp.cmd_dispatch, to=[self.PEER], body="hi", strict=True), "")
+
+    def test_a_seat_that_wrote_only_long_ago_still_counts(self):
+        # Outside the recent-days window, so this needs the full listing.
+        self._join(self.PEER, day="2020-01-02")
+        self.assertEqual(self._as(self.ME, cccp.cmd_dispatch, to=[self.PEER], body="hi", strict=True), "")
+
+    def test_a_custom_id_that_wrote_is_addressable(self):
+        # CCCP_COMRADE_ID can be anything; once that seat has written, it is a real seat.
+        self._join("custom@id:xyz")
+        self.assertEqual(self._as(self.ME, cccp.cmd_dispatch, to=["custom@id:xyz"], body="hi"), "")
+
+    def test_aliases_broadcast_and_self_are_not_checked(self):
+        with _isolated_env(self.data, CCCP_COMRADE_ID=self.ME):
+            cccp.save_aliases(self.SLUG, self.ME, {self.PEER: "Captain"})
+        self.assertEqual(self._as(self.ME, cccp.cmd_dispatch, to=["Captain", "*", self.ME], body="hi", strict=True), "")
 
 
 class PublishedCatalogue(unittest.TestCase):
@@ -2457,7 +2551,7 @@ class UnpublishLargerThan(unittest.TestCase):
             yield
 
     def _args(self, **kw):
-        return type("Args", (), dict({"cell": self.slug, "to": [], "path": None,
+        return type("Args", (), dict({"cell": self.slug, "to": [], "path": None, "strict": False,
                                       "larger_than": None}, **kw))()
 
     def _run(self, fn, **kw):
@@ -3254,7 +3348,7 @@ class AliasRecords(unittest.TestCase):
         self.client = cccp.make_backend(cccp.resolve_config())
 
     def _args(self, **kw):
-        return type("Args", (), dict({"cell": self.SLUG}, **kw))()
+        return type("Args", (), dict({"cell": self.SLUG, "strict": False}, **kw))()
 
     def _dispatch(self, body):
         with mock.patch.object(cccp, "make_backend", return_value=self.client), contextlib.redirect_stdout(io.StringIO()):
@@ -3545,7 +3639,7 @@ class DayGazettes(unittest.TestCase):
         os.environ["CCCP_COMRADE_ID"] = who
         try:
             with mock.patch.object(cccp, "make_backend", return_value=self.client), contextlib.redirect_stdout(io.StringIO()):
-                cccp.cmd_dispatch(type("Args", (), {"cell": "demo", "to": [], "body": body, "deadline": None, "standing": False})())
+                cccp.cmd_dispatch(type("Args", (), {"cell": "demo", "to": [], "body": body, "deadline": None, "standing": False, "strict": False})())
         finally:
             os.environ["CCCP_COMRADE_ID"] = self.ME
 

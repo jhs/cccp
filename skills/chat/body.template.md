@@ -91,7 +91,7 @@ shutdown alice@hostA:3f9c2a slug=demo-cell reason=leave
 
 ## Step 3 — Send things
 
-Each send is a `Bash` call. Use the **slug** as the first argument. `--to <comrade-id>` targets specific comrades. To broadcast to the whole cell, either omit `--to` or use `--to '*'`.
+Each send is a `Bash` call. Use the **slug** as the first argument. `--to <comrade-id>` targets specific comrades. To broadcast to the whole cell, either omit `--to` or use `--to '*'`. A raw id is checked against the cell before sending: a malformed one (wrong shape, e.g. `cp-` for `cc-`) fails with nothing sent, and one that has never written to the cell sends with a `WARN` on stderr. Treat that warning as a probable typo or a seat that never joined; add `--strict` to make it fail instead.
 
 | To do this | Run this |
 |---|---|
