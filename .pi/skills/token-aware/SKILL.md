@@ -22,6 +22,8 @@ Call `token_watch` to opt in to notifications after future turns cross a context
 - A percentage repeated, or outside 0 to 100, fails the call instead of quietly narrowing the watch. Fix it and call again.
 - A milestone below the reading the watch starts at never fires. The opening line hands those back with their reminders — `SET TOO LATE, WILL NOT FIRE: 25%; 50% check status of Foo Bar` — so you can see what is not coming and reissue anything that still matters at a percentage you have not reached.
 
+After a compaction the watch re-arms itself, every milestone above the new reading, and says so on the next turn with a line like `Restart watch after compaction: 2% (20.0k/872k)`, never a second `Start watch`. Do not call `token_watch` again; the milestones and reminders you set are still armed. Treat the line as a compaction notice: your earlier plan may now be gone from your context, so re-read your notes.
+
 Call `token_watch` with `enabled: false` when monitoring is no longer wanted. It sends no more notifications until you start it again.
 
 ## Being seen from outside
