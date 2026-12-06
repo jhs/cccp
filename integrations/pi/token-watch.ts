@@ -4,7 +4,7 @@ import type { ContextUsage, ExtensionAPI } from "@earendil-works/pi-coding-agent
 import { TokenWatch, type Threshold } from "./token-watch-core.ts";
 import * as telemetry from "./telemetry.ts";
 
-type Reading = { time: number; percent: number; tokens: number; contextWindow: number };
+export type Reading = { time: number; percent: number; tokens: number; contextWindow: number };
 
 function humanize(n: number): string {
   if (n < 1_000) return String(Math.round(n));
@@ -39,10 +39,15 @@ function summary(value: Reading): string {
  * Each is echoed with its reminder, in the caller's own words, so what is being lost is legible rather than
  * merely counted; "SET TOO LATE" says why without shouting the instruction, which is the one thing here that
  * is not going to happen. Worded as `bin/claude-tokens` words it.
+ *
+ * After a compaction the watch re-arms and says `Restart watch after compaction:` instead, so the session can tell it
+ * has just lost its context from a watch it started itself (#67). Pi reports the compaction outright, so the line names
+ * it; `bin/claude-tokens` can only infer one from the fall it causes, and says `after drop from N%`.
  */
-function startLine(value: Reading, passed: Threshold[]): string {
+export function startLine(value: Reading, passed: Threshold[], compacted = false): string {
   const entries = passed.map(({ percent, reminder }) => (reminder ? `${percent}% ${reminder}` : `${percent}%`)).join("; ");
-  return `Start watch: ${summary(value)}${passed.length ? ` | SET TOO LATE, WILL NOT FIRE: ${entries}` : ""}`;
+  const lead = compacted ? "Restart watch after compaction" : "Start watch";
+  return `${lead}: ${summary(value)}${passed.length ? ` | SET TOO LATE, WILL NOT FIRE: ${entries}` : ""}`;
 }
 
 /** A crossing, worded exactly as `bin/claude-tokens watch` words it: one grammar, two harnesses, one thing to document. */
@@ -60,6 +65,7 @@ export function registerTokenWatch(pi: ExtensionAPI, log: (level: string, messag
   let previous: Reading | undefined;
   let lastUsage: Reading | undefined;
   let waiting = false;
+  let compacted = false;
 
   const current = (ctx: { getContextUsage(): ContextUsage | undefined }) => {
     const value = reading(ctx.getContextUsage());
@@ -99,9 +105,10 @@ export function registerTokenWatch(pi: ExtensionAPI, log: (level: string, messag
       const passed = watch.prime(value.percent);
       previous = value;
       pi.sendMessage(
-        { customType: "token-watch", content: startLine(value, passed), display: true },
+        { customType: "token-watch", content: startLine(value, passed, compacted), display: true },
         { deliverAs: "followUp", triggerTurn: true },
       );
+      compacted = false;
       return;
     }
 
@@ -127,6 +134,7 @@ export function registerTokenWatch(pi: ExtensionAPI, log: (level: string, messag
     watch?.reset();
     previous = undefined;
     waiting = false;
+    compacted = watch !== undefined;
   });
 
   pi.registerTool({
@@ -160,11 +168,13 @@ export function registerTokenWatch(pi: ExtensionAPI, log: (level: string, messag
       if (params.enabled === false) {
         watch = undefined;
         previous = undefined;
+        compacted = false;
         return { content: [{ type: "text" as const, text: "Token watch stopped" }], details: {} };
       }
       // A bad threshold list throws out of the constructor and surfaces as a tool error, which is the point: the
       // agent sees what it got wrong and reissues the call, rather than a silently narrowed watch running for hours.
       watch = new TokenWatch(params.thresholds?.length ? params.thresholds : undefined);
+      compacted = false;
       const value = current(ctx);
       previous = value;
       waiting = !value;

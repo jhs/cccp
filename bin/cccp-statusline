@@ -82,6 +82,10 @@ fi
 # there is nothing to translate. `updated_at` is the one thing the payload cannot
 # supply - it is when THIS read happened, and it has to travel inside the file
 # because a snapshot copied to another machine takes its mtime from the copy.
+#
+# Verbatim includes context_window.context_window_size: it is the harness's own figure for the MODEL's window, never
+# defaulted or overridden here, and it is not the auto-compact window, which the payload does not carry (#67; see the
+# context_window notes in docs/telemetry-snapshots.md).
 sid=$(printf '%s' "$input" | jq -r '.session_id // empty')
 if [[ -n "$sid" ]]; then
     mkdir -p "$tele_dir" 2>/dev/null

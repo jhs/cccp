@@ -427,8 +427,8 @@ class CompactionRearm(unittest.TestCase):
         self.feed(w, 40, 0.0)
         self.assertEqual([e["threshold"] for e in self.feed(w, 80, 60.0)], [50.0, 75.0])
         restart = self.feed(w, 12, 120.0)
-        self.assertEqual([e["event"] for e in restart], ["start"])
-        self.assertEqual(claude_tokens.watch_line(restart[0]), "Start watch: 12% (24k/200k)")
+        self.assertEqual([e["event"] for e in restart], ["restart"])
+        self.assertEqual(claude_tokens.watch_line(restart[0]), "Restart watch after drop from 80%: 12% (24k/200k)")
         again = self.feed(w, 77, 180.0)
         self.assertEqual([(e["threshold"], e["reminder"]) for e in again], [(50.0, None), (75.0, "wrap up")])
 
@@ -439,7 +439,26 @@ class CompactionRearm(unittest.TestCase):
         self.feed(w, 80, 60.0)
         self.assertEqual([e["event"] for e in claude_tokens.advance(w, {"target": "t", "error": "no reading"}, 90.0, self.PLAN)],
                          ["waiting"])
-        self.assertEqual([e["event"] for e in self.feed(w, 12, 120.0)], ["start"])
+        self.assertEqual([e["event"] for e in self.feed(w, 12, 120.0)], ["restart"])
+
+    def test_a_restart_is_distinguishable_from_the_first_arm(self):
+        """#67: a fleet watcher must be able to tell "this seat just compacted" from "the watch just began"."""
+        w = {"target": "t", "prev": None, "armed": set(), "problem": None}
+        [start] = self.feed(w, 40, 0.0)
+        self.assertEqual(start["event"], "start")
+        self.assertNotIn("from_pct", start)
+        self.feed(w, 80, 60.0)
+        [restart] = self.feed(w, 12, 120.0)
+        self.assertEqual((restart["event"], restart["from_pct"], restart["already_passed"]), ("restart", 80, []))
+        self.assertFalse(claude_tokens.watch_line(restart).startswith("Start watch"))
+
+    def test_a_restart_above_a_breakpoint_reports_it_as_never_firing(self):
+        w = {"target": "t", "prev": None, "armed": set(), "problem": None}
+        self.feed(w, 40, 0.0)
+        self.feed(w, 90, 60.0)
+        [restart] = self.feed(w, 60, 120.0)
+        self.assertEqual(restart["already_passed"], [{"threshold": 50.0, "reminder": None}])
+        self.assertEqual(claude_tokens.watch_line(restart), "Restart watch after drop from 90%: 60% (120k/200k) | SET TOO LATE, WILL NOT FIRE: 50%")
 
     def test_a_small_trim_does_not_refire_a_breakpoint(self):
         w = {"target": "t", "prev": None, "armed": set(), "problem": None}
@@ -447,6 +466,19 @@ class CompactionRearm(unittest.TestCase):
         self.feed(w, 52, 60.0)
         self.assertEqual(self.feed(w, 48, 120.0), [])
         self.assertEqual(self.feed(w, 51, 180.0), [])
+
+
+class EtaScale(unittest.TestCase):
+    """#67: ETAs live on the same scale as the breakpoints, the harness's percent, not tokens over `size`."""
+
+    def test_eta_follows_the_percent_even_when_size_is_a_larger_window(self):
+        # Claude Code 2.1.336+: the percent is of a 400K auto-compact window while `size` is the model's 1M.
+        w = {"target": "t", "prev": None, "armed": set(), "problem": None}
+        plan = {90.0: None, 95.0: None}
+        list(claude_tokens.advance(w, {"target": "t", "pct": 50, "used": 200_000, "size": 1_000_000}, 0.0, plan))
+        [crossed] = claude_tokens.advance(w, {"target": "t", "pct": 90, "used": 360_000, "size": 1_000_000}, 400.0, plan)
+        # 40 points in 400s is 0.1 points a second, so 5 more points is 50s - not the 590K tokens to a 950K "95%".
+        self.assertEqual(crossed["eta_seconds"], {95.0: 50.0})
 
 
 class ThresholdSpecs(unittest.TestCase):
@@ -581,6 +613,17 @@ class WriterAgreesWithReader(TreeCase):
         # Everything else goes through verbatim - no translation, no invention.
         self.assertEqual({k: v for k, v in written.items() if k != "updated_at"},
                          json.loads(payload))
+
+    def test_the_harness_window_size_is_recorded_as_reported(self):
+        """#67: a 200K session must not become 1M, nor a 1M one 200K, on its way to disk. Nothing is defaulted."""
+        for size in (200_000, 1_000_000):
+            with self.subTest(size=size):
+                payload = snapshot(CC_SID, pct=21, used=41_947, size=size)
+                subprocess.run([str(REPO / "bin" / "cccp-statusline"), f"--plugin-data={self.data}"],
+                               input=json.dumps(payload).encode(), check=True, capture_output=True)
+                [(_, written)] = claude_tokens.match_target("cc-4f2a1b", claude_tokens.scan())
+                self.assertEqual(written["context_window"]["context_window_size"], size)
+                self.assertEqual(claude_tokens.metrics(written)["size"], size)
 
 
 if __name__ == "__main__":

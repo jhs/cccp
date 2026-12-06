@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import cccpExtension from "../integrations/pi/cccp-comrade.ts";
 import { DEFAULT_THRESHOLDS, TokenWatch, normalizeThresholds } from "../integrations/pi/token-watch-core.ts";
+import { startLine } from "../integrations/pi/token-watch.ts";
 
 /** Bare percentages, for the tests that do not care about reminders. */
 const at = (...percents: number[]) => percents.map((percent) => ({ percent }));
@@ -88,4 +89,12 @@ test("a percentage outside the window is refused rather than dropped", () => {
   for (const percent of [0, -5, 101, Number.NaN]) {
     assert.throws(() => normalizeThresholds([{ percent, reminder: "would never fire" }]), /must be over 0 and at most 100/);
   }
+});
+
+test("a compaction restart is worded apart from the first arm", () => {
+  // #67: the session must be able to tell "I just lost my context" from "I just started watching".
+  const value = { time: 0, percent: 12, tokens: 24_000, contextWindow: 200_000 };
+  assert.equal(startLine(value, []), "Start watch: 12% (24k/200k)");
+  assert.equal(startLine(value, [], true), "Restart watch after compaction: 12% (24k/200k)");
+  assert.equal(startLine(value, at(10), true), "Restart watch after compaction: 12% (24k/200k) | SET TOO LATE, WILL NOT FIRE: 10%");
 });

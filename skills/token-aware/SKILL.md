@@ -32,6 +32,15 @@ claude-tokens status
 
 Prints one line, e.g. `38% (76k/200k) | snapshot 4s old`. The snapshot reflects the last prompt/response Claude turn, so it lags the current turn slightly.
 
+### What 100% means
+
+The percentage and the window size are the harness's own numbers, passed through unchanged; `claude-tokens` corrects neither. They need not describe the same window. The size after the slash is the **model's** full context window (`/1M` on a native-1M model). Auto-compaction, though, fires at the **auto-compact window**, which can be much smaller: Claude Code's documented default for a native-1M model compacts near 367K tokens, and `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, the `autoCompactWindow` setting and `/autocompact` move it. The payload does not report that window, so nothing here can read it.
+
+- **Claude Code 2.1.336 and later:** the percentage is of the auto-compact window, so 100% is where compaction happens. The size shown is still the model's, so `92% (338k/1M)` is consistent: 92% of the way to a compaction near 367K.
+- **Claude Code before 2.1.336:** the percentage is of the model's full window. On a 1M model that compacts near 367K, compaction lands near 37%, and a 50/75/90/95 milestone **never fires**. Set milestones below where this session actually compacts, or upgrade Claude Code.
+
+A Claude Code snapshot records its version as `version`. When you cannot tell which case applies, set an early milestone too.
+
 ## Watch milestones during long work (Monitor)
 
 Run under the **Monitor** tool to get timely notifications as usage climbs:
@@ -87,6 +96,16 @@ Start watch: 62% (620.1k/1M) | SET TOO LATE, WILL NOT FIRE: 25%; 50% check statu
 ```
 
 Reissue anything there that still matters, at a percentage you have not reached yet.
+
+### After a compaction
+
+When usage falls more than 10 points between readings, context was thrown away. That is almost always a compaction, though a rewind does it too. The watch then re-arms every milestone above the new reading and says so with a **restart** line, never a second `Start watch`:
+
+```
+Restart watch after drop from 36%: 4% (41.2k/1M)
+```
+
+A restart line takes the same `| SET TOO LATE, WILL NOT FIRE: ...` tail as a start line. Treat it as a compaction notice. If the watch is your own, your earlier plan may now be gone from your context, so re-read your notes. If you are watching a comrade, that comrade has just lost its working state. With `--json` the event is `"event": "restart"`, with `from_pct` set to the reading it fell from. A watch's first line is always `"event": "start"`.
 
 ## Reporting on other comrades
 

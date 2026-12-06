@@ -65,6 +65,15 @@ Present once the session has a reading, as `context_window`:
 | `total_input_tokens` / `total_output_tokens` | number | The same numerator as a split; readers sum them |
 | `used_percentage` | number | Percent used; preferred over the computed ratio when present |
 
+Both the window size and the percent are the harness's own and pass through unaltered. A producer must not
+default the size or swap in a guessed one. In the Claude Code statusLine payload, `context_window_size` is the
+*model's* window (200K, or 1M for an extended-context model). From Claude Code 2.1.336, `used_percentage` is
+measured against the *auto-compact window*, which is often far smaller (near 400K by default on a native-1M
+model). Before 2.1.336 it was a percent of `context_window_size`. So on current Claude Code 100% means "compacts
+now", and `used / context_window_size` does not equal `used_percentage`. Readers take the percent as given and do
+not rederive it. The payload has no field for the auto-compact window, so a reader cannot correct an older
+version's percent either. `skills/token-aware/SKILL.md` explains this to the agent reading the numbers (#67).
+
 Present when the producer has one -- a display label is not something every
 harness can invent, and an unnamed session genuinely has no name:
 

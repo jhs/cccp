@@ -68,8 +68,9 @@ def _data_dir():
 DEFAULT_THRESHOLDS = (50, 75, 90, 95)
 
 # A reading this many points below the one before it is a new context climb - a compaction, or a restarted session -
-# and the watch starts over (#39). Usage only falls when context is thrown away, so the margin just keeps a small trim
-# from re-firing a breakpoint it sits beside.
+# and the watch starts over (#39) with a `restart` event rather than a second `start`, so a watcher can tell "this
+# session just lost its context" from "the watch just began" (#67). Usage only falls when context is thrown away, so
+# the margin just keeps a small trim from re-firing a breakpoint it sits beside.
 RESTART_DROP_PCT = 10
 
 THRESHOLD_SPEC = re.compile(r"\s*(\d+(?:\.\d+)?)\s*%?\s*(.*)", re.S)
@@ -330,7 +331,15 @@ def metrics(payload):
     context as a single number (Pi), input+output for one that reports a split
     (the Claude Code statusLine payload). A window size with NEITHER is not a
     reading - saying 0% because nothing counted the tokens is the confident-lie
-    failure this file exists to avoid."""
+    failure this file exists to avoid.
+
+    Both the size and the percent are the harness's own, unaltered (#67). In Claude Code, `context_window_size` is the
+    MODEL's window (1M for a native-1M model), but auto-compaction fires at the auto-compact window, which can be far
+    smaller (Claude Code's documented default for a native-1M model compacts near 367K). From Claude Code 2.1.336
+    `used_percentage` is measured against that auto-compact window, so `pct` reaches 100 at compaction while `size`
+    still says 1M. Before 2.1.336 it is a percent of the model window, so a session that compacts early never reaches
+    the high percents at all. The payload carries no auto-compact window to correct either case from, so neither is
+    second-guessed here: skills/token-aware/SKILL.md tells the caller what 100% means."""
     cw = payload.get("context_window") or {}
     size = cw.get("context_window_size") or 0
     used = cw.get("total_tokens")
@@ -421,9 +430,12 @@ def advance(w, r, now, plan):
     w["problem"] = None
 
     # An external poller has no compaction event to hook, so a compaction is inferred from the fall it causes. Forgetting
-    # `prev` sends this reading down the start path: every breakpoint above it re-arms, and a fresh start line says so.
+    # `prev` sends this reading down the start path: every breakpoint above it re-arms. The event is `restart`, not
+    # `start`, and names the reading it fell from: a fleet watcher otherwise had to scrape the transcript to notice that
+    # a seat had just auto-compacted at all (#67).
     last, w["last"] = w.get("last"), r["pct"]
-    if last is not None and r["pct"] < last - RESTART_DROP_PCT:
+    fell = last is not None and r["pct"] < last - RESTART_DROP_PCT
+    if fell:
         w["prev"] = None
 
     if w["prev"] is None:
@@ -434,8 +446,11 @@ def advance(w, r, now, plan):
         # something without being told what, which is the silent loss this
         # feature exists to prevent, merely moved to the other end of the run.
         w["armed"] = {t for t in plan if r["pct"] >= t}
-        yield dict(r, event="start",
-                   already_passed=[{"threshold": t, "reminder": plan[t]} for t in sorted(w["armed"])])
+        passed = [{"threshold": t, "reminder": plan[t]} for t in sorted(w["armed"])]
+        if fell:
+            yield dict(r, event="restart", from_pct=last, already_passed=passed)
+        else:
+            yield dict(r, event="start", already_passed=passed)
         w["prev"] = {"t": now, "pct": r["pct"], "used": r["used"]}
         return
 
@@ -446,12 +461,14 @@ def advance(w, r, now, plan):
         prev = w["prev"]
         dt = now - prev["t"]
         vel = (r["used"] - prev["used"]) / dt * 60 if dt > 0 else 0
+        # ETAs are projected in percent, the scale the breakpoints are written in, not in tokens against `size`. Claude
+        # Code's percent can be of the auto-compact window while `size` is the model's (see metrics), and a token
+        # projection then aims a 95% ETA at 950K on a session that compacts near 367K (#67).
+        pct_rate = (r["pct"] - prev["pct"]) / dt if dt > 0 else 0
         etas = {}
-        if vel > 0:
-            for x in (x for x in plan if x > t):
-                want = x / 100 * r["size"]
-                if want > r["used"]:
-                    etas[x] = (want - r["used"]) / vel * 60
+        if pct_rate > 0:
+            for x in (x for x in plan if x > t and x > r["pct"]):
+                etas[x] = (x - r["pct"]) / pct_rate
         # `reminder` is always present, null when the breakpoint carried none, so
         # a --json consumer never has to tell a missing key from an unlabelled one.
         yield dict(r, event="crossed", threshold=t, reminder=plan[t], since_seconds=dt,
@@ -468,8 +485,11 @@ def watch_line(e):
         if e.get("error") == "no reading":
             return "Waiting for first reading..."
         return status_line(e, terse=True)
-    if e["event"] == "start":
-        line = "Start watch: " + summary(e)
+    if e["event"] in ("start", "restart"):
+        # A restart is worded as a fall, not as a compaction: the fall is what was observed, and a rewind throws context
+        # away too. It shares the start line's tail, because a restart re-arms exactly as a start arms.
+        lead = f"Restart watch after drop from {e['from_pct']:.0f}%: " if e["event"] == "restart" else "Start watch: "
+        line = lead + summary(e)
         # A breakpoint below where the watch started never speaks. Saying so once
         # is the difference between an agent knowing an instruction is not coming
         # and assuming one is: see the `ambiguous` case for the same instinct.
