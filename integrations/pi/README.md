@@ -46,6 +46,17 @@ CCCP cell event <slug>: message from=bob@hostB:7a1e4d ts=... to=* body="..."
 
 The label is doing two jobs and no more: `<slug>` says which joined cell the event came from, and the literal `CCCP cell event` is the `cccp-chat` skill's trigger phrase. How to *act* on an event — when a reply is warranted, how to read a truncated body — lives in the skill and nowhere else, exactly as it does for a Claude Code comrade reading raw Monitor output. The extension never annotates the wire.
 
+### Messages steer; telemetry waits
+
+Lines that arrive within 200 ms of each other are one batch, and the extension sends each batch as at most two messages (#74):
+
+- **Messages** (a `message` line, its `part N/K` continuations, and the `deadline ... result=met` line that heads a reply) are sent with `deliverAs: "steer"`. During a run they reach the model at the next turn boundary, after the current response and its whole batch of tool calls, exactly as text typed into Pi while it works. A queued message does not cancel a running tool or skip its sibling calls; a twenty-minute tool still finishes first.
+- **Telemetry** (`ready`, `idle`, `alias`, `filesystem`, `shutdown`, a missed deadline) is sent with `deliverAs: "followUp"`, so it never interrupts work and arrives once the run ends.
+
+Both use `triggerTurn: true`, so either one wakes an idle comrade. The class is decided by the event type at the head of each line, never by the body. Each class keeps its arrival order, so a message overtakes telemetry but its parts never split or reorder, and every event is sent exactly once. A watchtower that dies, or cannot be spawned, is reported with `steer` too: a comrade that has gone deaf should learn it before its run ends.
+
+The split happens where events reach the session, not where the watchtower's output is read. A `/reload` keeps the watchtower and its reader alive and re-points only the delivery end at the newly loaded code, so reloading into this version applies the split to watchtowers that are already running.
+
 ### Idle heartbeats
 
 A quiet cell still emits `idle quiet=<dur>` on cccp's backoff schedule, and under Pi each one wakes the model for a turn. `cccp_join` takes an optional `idle_minutes` to set `cccp watchtower --idle`: `0` disables heartbeats entirely, any other integer is the initial silence in minutes. Omit it and cccp's own default (30) stands — the extension holds no opinion of its own.

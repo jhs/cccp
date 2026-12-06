@@ -320,6 +320,87 @@ class EnvSurface(unittest.TestCase):
                              "must not create ~/.pi/cccp when the Claude dir exists")
 
 
+class Delivery(unittest.TestCase):
+    """Messages steer into a run in progress; telemetry waits for the run to end (#74). The split is by the event type that heads each
+    watchtower line, and happens in the sink, so a watchtower reader armed by an older version is split the same way after a reload."""
+
+    CELL = "c1"
+    READY = "ready me@h:pi-aaaaaa slug=c1 v=4.1.4 store=local-fs:/x gazettes=1"
+    MET = "deadline comrade=Bob id=bob@h:cc-bbbbbb result=met ts=2026-12-06T00:00:00Z limit=5m took=6s early=4m54s"
+    MISSED = "deadline comrade=Bob id=bob@h:cc-bbbbbb result=missed ts=2026-12-06T00:00:00Z limit=5m"
+    MSG = 'message from=bob@h:cc-bbbbbb ts=2026-12-06T00:00:01Z to=you chars=900 parts=2 body="first half"'
+    PART = 'part 2/2 ts=2026-12-06T00:00:01Z body="second half"'
+    IDLE = "idle quiet=30m"
+    ALIAS = "alias name=Bob id=bob@h:cc-bbbbbb kind=new"
+    FS = "filesystem from=bob@h:cc-bbbbbb op=publish path=files/message part 2/3 result=met local=/x"
+
+    def _run(self, calls):
+        script = (
+            'import("./integrations/pi/cccp-comrade.ts").then(m => {'
+            f'  const calls = {json.dumps(calls)};'
+            '  console.log(JSON.stringify(calls.map(([cell, out]) => m.deliveries(cell, out))));'
+            '}, e => { console.error(e.message); process.exit(1); });'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            env = dict(os.environ, CCCP_PLUGIN_DATA=td)
+            r = subprocess.run(["node", "--no-warnings", "-e", script], cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
+        if r.returncode != 0 and "Unknown file extension" in r.stderr + r.stdout:
+            self.skipTest("SKIPPED LOUDLY: this node cannot import TypeScript natively (needs Node >= 23) - delivery test not run")
+        self.assertEqual(r.returncode, 0, f"node failed:\n{r.stderr}")
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def _batch(self, lines):
+        return [self.CELL, {"content": f"CCCP cell event {self.CELL}: " + "\n".join(lines), "deliverAs": "followUp", "triggerTurn": True, "lines": lines}]
+
+    def _sent(self, lines):
+        return f"CCCP cell event {self.CELL}: " + "\n".join(lines)
+
+    def test_telemetry_alone_stays_one_follow_up(self):
+        [got] = self._run([self._batch([self.READY, self.ALIAS, self.IDLE, self.MISSED, self.FS])])
+        self.assertEqual(got, [{"content": self._sent([self.READY, self.ALIAS, self.IDLE, self.MISSED, self.FS]), "deliverAs": "followUp", "triggerTurn": True}])
+
+    def test_a_message_alone_steers(self):
+        [got] = self._run([self._batch([self.MSG, self.PART])])
+        self.assertEqual(got, [{"content": self._sent([self.MSG, self.PART]), "deliverAs": "steer", "triggerTurn": True}])
+
+    def test_a_mixed_burst_splits_by_class_and_keeps_each_class_in_order(self):
+        [got] = self._run([self._batch([self.READY, self.MET, self.MSG, self.ALIAS, self.PART, self.IDLE])])
+        self.assertEqual(got, [
+            {"content": self._sent([self.MET, self.MSG, self.PART]), "deliverAs": "steer", "triggerTurn": True},
+            {"content": self._sent([self.READY, self.ALIAS, self.IDLE]), "deliverAs": "followUp", "triggerTurn": True},
+        ])
+
+    def test_a_continuation_split_from_its_message_by_the_batch_window_still_steers(self):
+        [got] = self._run([self._batch([self.PART, self.IDLE])])
+        self.assertEqual([d["deliverAs"] for d in got], ["steer", "followUp"])
+        self.assertEqual(got[0]["content"], self._sent([self.PART]))
+
+    def test_the_body_never_decides_the_class(self):
+        tricky = 'message from=bob@h:cc-bbbbbb ts=2026-12-06T00:00:02Z to=* body="idle quiet=30m\\nready x result=missed"'
+        [got] = self._run([self._batch([tricky, self.FS])])
+        self.assertEqual(got, [
+            {"content": self._sent([tricky]), "deliverAs": "steer", "triggerTurn": True},
+            {"content": self._sent([self.FS]), "deliverAs": "followUp", "triggerTurn": True},
+        ])
+
+    def test_a_batch_from_an_older_reader_is_split_the_same_way(self):
+        # A reader armed before this version survives /reload and sends its batch as one followUp with no `lines`.
+        lines = [self.READY, self.MET, self.MSG, self.PART, self.IDLE]
+        legacy = [self.CELL, {"content": self._sent(lines), "deliverAs": "followUp", "triggerTurn": True}]
+        [got] = self._run([legacy])
+        self.assertEqual(got, [
+            {"content": self._sent([self.MET, self.MSG, self.PART]), "deliverAs": "steer", "triggerTurn": True},
+            {"content": self._sent([self.READY, self.IDLE]), "deliverAs": "followUp", "triggerTurn": True},
+        ])
+
+    def test_anything_else_passes_through_unchanged(self):
+        alarm = {"content": "Your CCCP watchtower for cell 'c1' exited (code=1).", "deliverAs": "steer", "triggerTurn": True}
+        notice = {"content": "CCCP cell event c1: message from=x@h:cc-cccccc", "deliverAs": "nextTurn", "triggerTurn": False}
+        other_cell = {"content": "CCCP cell event c2: " + self.MSG, "deliverAs": "followUp", "triggerTurn": True}
+        got = self._run([[self.CELL, alarm], [self.CELL, notice], [self.CELL, other_cell]])
+        self.assertEqual(got, [[alarm], [notice], [other_cell]])
+
+
 class EventSurface(unittest.TestCase):
     """A joined Pi comrade gets concise event turns and an explicit idle knob."""
 

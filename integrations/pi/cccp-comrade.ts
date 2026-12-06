@@ -25,11 +25,13 @@
  *   cccp_join         Membership, per cell. The cell slug is always a tool argument — never env, never
  *                     invented. A session may join any number of cells (or none: sessions that never join stay
  *                     dormant). Each join spawns `cccp watchtower <slug>` (with `--idle <minutes>` only when the caller
- *                     asked for one) and injects its stdout lines into the session via
- *                     pi.sendMessage({deliverAs: "followUp", triggerTurn: true}) — the same
- *                     full-parity behavior a Claude Code comrade gets from the Monitor tool. Telemetry lines
- *                     (ready/idle/alias/shutdown) are delivered too; emission policy belongs to cccp's own knobs
- *                     (idle intervals, --quiet, alias opt-in), never to this extension.
+ *                     asked for one) and injects its stdout lines into the session via pi.sendMessage with
+ *                     triggerTurn: true — the same full-parity behavior a Claude Code comrade gets from the
+ *                     Monitor tool. Messages are `steer`ed, so they reach the model at the next turn boundary of
+ *                     a run in progress, as typed input does, rather than after the whole run (#74). Telemetry
+ *                     lines (ready/idle/alias/filesystem/shutdown, a missed deadline) stay `followUp`: delivered,
+ *                     but never in the middle of work. See `deliveries`. Emission policy belongs to cccp's own
+ *                     knobs (idle intervals, --quiet, alias opt-in), never to this extension.
  *
  *   cccp_dispatch     One message: cell is an argument, body goes over stdin (no shell-quoting hazards).
  *
@@ -172,6 +174,33 @@ export function watchtowerArgs(cell: string, idleMinutes?: number, also: readonl
 	return ["watchtower", cell, ...(idleMinutes === undefined ? [] : ["--idle", String(idleMinutes)]), ...also.flatMap((id) => ["--also", id])];
 }
 
+/** Whether a watchtower line is (part of) a message, and so steers into a run in progress (#74). Decided by the event type at the
+ *  head of the line, never by the body: a `message`, its `part N/K` continuations (#68), and the `deadline ... result=met` line the
+ *  watchtower prints immediately before the message that met it, as that message's header. Everything else is telemetry. */
+export function steersLine(line: string): boolean {
+	return line.startsWith("message ") || /^part \d+\/\d+ /.test(line) || (line.startsWith("deadline ") && / result=met(?: |$)/.test(line));
+}
+
+/** What the sink actually sends for one Outbound (#74). A watchtower batch splits in two: its message lines as one `steer`, then the
+ *  rest as one `followUp`, each in arrival order, so a message overtakes telemetry but its parts are never split, reordered or sent
+ *  twice. Any other Outbound passes through unchanged.
+ *
+ *  This runs in the sink, which every extension instance re-points on `session_start`, and not in the watchtower's stdout reader,
+ *  which a `/reload` keeps alive from whichever instance armed it. A reader armed by an older version, which sent its batch as one
+ *  `followUp` with no `lines`, is recognized by its `CCCP cell event <cell>: ` label and split the same way, so an upgrade by
+ *  `/reload` applies this policy to watchtowers that are already running. */
+export function deliveries(cell: string, out: Outbound): Outbound[] {
+	const label = eventMessage(cell, "");
+	const lines = out.lines ?? (out.deliverAs === "followUp" && out.content.startsWith(label) ? out.content.slice(label.length).split("\n") : undefined);
+	if (!lines) return [out];
+	const steer = lines.filter(steersLine);
+	const rest = lines.filter((line) => !steersLine(line));
+	return [
+		...(steer.length ? [{ content: eventMessage(cell, steer.join("\n")), deliverAs: "steer" as const, triggerTurn: true }] : []),
+		...(rest.length ? [{ content: eventMessage(cell, rest.join("\n")), deliverAs: "followUp" as const, triggerTurn: true }] : []),
+	];
+}
+
 /** cccp's own test (`is_comrade_id`): an id always carries both '@' and ':', a shell-safe alias never does. */
 export function isComradeId(s: string): boolean {
 	return s.includes("@") && s.includes(":");
@@ -197,8 +226,9 @@ type Tower = {
 	released?: boolean;
 };
 
-/** One thing a watchtower needs to tell the session. */
-type Outbound = { content: string; deliverAs: "followUp" | "nextTurn"; triggerTurn: boolean };
+/** One thing a watchtower needs to tell the session. `lines` marks a batch of the watchtower's own stdout, which the sink splits by
+ *  delivery class (`deliveries`); without it, `content` is delivered as it is. */
+export type Outbound = { content: string; deliverAs: "steer" | "followUp" | "nextTurn"; triggerTurn: boolean; lines?: string[] };
 
 /** The state that outlives an in-process `/reload`, parked on `globalThis`.
  *
@@ -375,14 +405,16 @@ export default function (pi: ExtensionAPI) {
 		// Claim delivery for THIS instance before anything else can produce a line, and flush whatever the
 		// handover window buffered. On the fast path those buffered lines ARE the reload's whole cost: a
 		// couple of dozen milliseconds of events, delivered late rather than lost.
-		stash.sink = (cell, out) => {
-			log("INFO", `Cell ${cell} event: ${JSON.stringify(out.content)}`);
-			try {
-				pi.sendMessage({ customType: "cccp-event", content: out.content, display: true }, { deliverAs: out.deliverAs, triggerTurn: out.triggerTurn });
-			} catch (e) {
-				// A throw here is an uncaughtException when it happens in an async callback, which exits pi
-				// and takes the comrade's window with it (#33). One dropped event, logged, is the price.
-				log("ERROR", `Drop cell ${cell} event, the session refused it (${e instanceof Error ? e.message : String(e)}): ${JSON.stringify(out.content)}`);
+		stash.sink = (cell, received) => {
+			for (const out of deliveries(cell, received)) {
+				log("INFO", `Deliver cell ${cell} event as ${out.deliverAs}: ${JSON.stringify(out.content)}`);
+				try {
+					pi.sendMessage({ customType: "cccp-event", content: out.content, display: true }, { deliverAs: out.deliverAs, triggerTurn: out.triggerTurn });
+				} catch (e) {
+					// A throw here is an uncaughtException when it happens in an async callback, which exits pi
+					// and takes the comrade's window with it (#33). One dropped event, logged, is the price.
+					log("ERROR", `Drop cell ${cell} event, the session refused it (${e instanceof Error ? e.message : String(e)}): ${JSON.stringify(out.content)}`);
+				}
 			}
 		};
 		stash.closed = false;
@@ -679,7 +711,9 @@ export default function (pi: ExtensionAPI) {
 				log("INFO", `Drop cell ${cell} lines from a watchtower released at a session switch: ${JSON.stringify(lines)}`);
 				return;
 			}
-			emit(stash, cell, { content: eventMessage(cell, lines.join("\n")), deliverAs: "followUp", triggerTurn: true });
+			// `lines` lets the sink split the batch into messages and telemetry (#74). The split is the sink's, not this reader's: a
+			// `/reload` keeps this reader alive across versions, and only the sink is re-pointed by the code now loaded.
+			emit(stash, cell, { content: eventMessage(cell, lines.join("\n")), deliverAs: "followUp", triggerTurn: true, lines });
 		};
 		readline.createInterface({ input: proc.stdout! }).on("line", (line) => {
 			if (line.startsWith("ready ")) settle("ready");
@@ -700,7 +734,8 @@ export default function (pi: ExtensionAPI) {
 			if (stash.towers.get(cell)?.proc === proc) stash.towers.delete(cell);
 			emit(stash, cell, {
 				content: `Your CCCP watchtower for cell '${cell}' could not be started (${reason}). You are NOT receiving that cell's events, though outgoing cccp_dispatch may still work. Tell the user now.`,
-				deliverAs: "followUp",
+				// Steered like a message (#74): a comrade that has gone deaf should not find out only after a long run.
+				deliverAs: "steer",
 				triggerTurn: true,
 			});
 		});
@@ -725,7 +760,8 @@ export default function (pi: ExtensionAPI) {
 			const detail = tower.stderrTail.length ? `\nRecent watchtower stderr:\n${tower.stderrTail.join("\n")}` : "";
 			emit(stash, cell, {
 				content: `Your CCCP watchtower for cell '${cell}' exited (${how}). You are NO LONGER receiving that cell's events, though outgoing cccp_dispatch may still work. Tell the user now, and rejoin with cccp_join if appropriate.${detail}`,
-				deliverAs: "followUp",
+				// Steered like a message (#74): a comrade that has gone deaf should not find out only after a long run.
+				deliverAs: "steer",
 				triggerTurn: true,
 			});
 		});
