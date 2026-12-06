@@ -1,6 +1,6 @@
 {
   "name": "@jhs/cccp",
-  "version": "4.1.2",
+  "version": "4.1.3",
   "type": "module",
   "description": "CCCP comrade support for the Pi coding agent — a Pi session joins CCCP cells as a full peer",
   "keywords": [
