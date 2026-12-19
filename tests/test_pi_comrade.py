@@ -401,6 +401,108 @@ class Delivery(unittest.TestCase):
         self.assertEqual(got, [[alarm], [notice], [other_cell]])
 
 
+class CompactDelivery(Delivery):
+    """CCCP_COMPACT_EVENTS=1: telemetry reaches the model with no turn and no transcript row; everything that may need the
+    comrade still costs a turn, and each event batch carries a one-line summary for the TUI. Off, nothing changes (Delivery)."""
+
+    SHUTDOWN = "shutdown me@h:pi-aaaaaa slug=c1 reason=signal"
+    UNKNOWN = "weather today=sunny"
+    BCAST = 'message from=Bob ts=2026-12-06T00:00:03Z to=* body="all hands:\\n  read this"'
+    LONG = 'message from=Bob ts=2026-12-06T00:00:04Z to=you chars=5320 truncated=true preview="full design doc"'
+
+    def _compact(self, calls):
+        script = (
+            'import("./integrations/pi/cccp-comrade.ts").then(m => {'
+            f'  const calls = {json.dumps(calls)};'
+            '  console.log(JSON.stringify(calls.map(([cell, out]) => m.deliveries(cell, out, true))));'
+            '}, e => { console.error(e.message); process.exit(1); });'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            env = dict(os.environ, CCCP_PLUGIN_DATA=td)
+            r = subprocess.run(["node", "--no-warnings", "-e", script], cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, f"node failed:\n{r.stderr}")
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def _js(self, expr, env_extra=None):
+        script = (
+            'import("./integrations/pi/cccp-comrade.ts").then(m => {'
+            f'  console.log(JSON.stringify({expr}));'
+            '}, e => { console.error(e.message); process.exit(1); });'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            env = dict(os.environ, CCCP_PLUGIN_DATA=td, **(env_extra or {}))
+            r = subprocess.run(["node", "--no-warnings", "-e", script], cwd=REPO, env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, f"node failed:\n{r.stderr}")
+        return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_the_setting_is_exactly_one(self):
+        got = self._js('["1", "0", "", "true", undefined].map(v => m.compactEvents(v === undefined ? {} : { CCCP_COMPACT_EVENTS: v }))')
+        self.assertEqual(got, [True, False, False, False, False])
+
+    def test_telemetry_is_silent_with_no_turn_and_no_row(self):
+        [got] = self._compact([self._batch([self.READY, self.ALIAS, self.IDLE, self.FS])])
+        self.assertEqual(got, [{
+            "content": self._sent([self.READY, self.ALIAS, self.IDLE, self.FS]), "deliverAs": "followUp", "triggerTurn": False, "display": False,
+            "summary": "cccp c1 ready v4.1.4 · alias +Bob · idle 30m · file publish files/message from bob@h:cc-bbbbbb",
+        }])
+
+    def test_a_met_deadline_alone_is_telemetry(self):
+        [got] = self._compact([self._batch([self.MET])])
+        self.assertEqual([(d["triggerTurn"], d["display"]) for d in got], [(False, False)])
+
+    def test_a_message_still_steers_a_turn_with_a_summary(self):
+        [got] = self._compact([self._batch([self.MET, self.MSG, self.PART])])
+        self.assertEqual(got, [{
+            "content": self._sent([self.MET, self.MSG, self.PART]), "deliverAs": "steer", "triggerTurn": True, "display": True,
+            "summary": "cccp c1 deadline met Bob · ← bob@h:cc-bbbbbb: first halfsecond half",
+        }])
+
+    def test_whatever_may_need_the_comrade_still_costs_a_turn(self):
+        [got] = self._compact([self._batch([self.IDLE, self.MISSED, self.SHUTDOWN, self.UNKNOWN, self.ALIAS])])
+        self.assertEqual(got, [
+            {"content": self._sent([self.IDLE, self.ALIAS]), "deliverAs": "followUp", "triggerTurn": False, "display": False,
+             "summary": "cccp c1 idle 30m · alias +Bob"},
+            {"content": self._sent([self.MISSED, self.SHUTDOWN, self.UNKNOWN]), "deliverAs": "followUp", "triggerTurn": True, "display": True,
+             "summary": "cccp c1 deadline MISSED Bob · shutdown reason=signal · weather today=sunny"},
+        ])
+
+    def test_a_mixed_burst_keeps_every_line_exactly_once(self):
+        lines = [self.READY, self.MET, self.MSG, self.ALIAS, self.PART, self.MISSED, self.IDLE]
+        [got] = self._compact([self._batch(lines)])
+        self.assertEqual([(d["deliverAs"], d["triggerTurn"]) for d in got], [("followUp", False), ("steer", True), ("followUp", True)])
+        sent = [l for d in got for l in d["content"].removeprefix(f"CCCP cell event {self.CELL}: ").split("\n")]
+        self.assertEqual(sorted(sent), sorted(lines))
+
+    def test_broadcast_and_truncated_bodies_summarise_on_one_line(self):
+        [[b], [t]] = self._compact([self._batch([self.BCAST]), self._batch([self.LONG])])
+        self.assertEqual(b["summary"], "cccp c1 ← Bob (all): all hands: read this")
+        self.assertEqual(t["summary"], "cccp c1 ← Bob: full design doc…")
+
+    def test_alarms_and_notices_pass_through_uncompacted(self):
+        alarm = {"content": "Your CCCP watchtower for cell 'c1' exited (code=1).", "deliverAs": "steer", "triggerTurn": True}
+        notice = {"content": "Re-armed CCCP watchtowers for 'c1'.", "deliverAs": "nextTurn", "triggerTurn": False}
+        self.assertEqual(self._compact([[self.CELL, alarm], [self.CELL, notice]]), [[alarm], [notice]])
+
+    def test_the_renderer_draws_one_line_only_for_compacted_events(self):
+        theme = '{ fg: (c, s) => `<${c}>${s}</${c}>` }'
+        opts = '(e) => ({ expanded: e, outputPad: 1 })'
+        got = self._js(
+            f'(() => {{ const t = {theme}, o = {opts};'
+            '  const compact = { role: "custom", customType: "cccp-event", content: "CCCP cell event c1: message from=Bob", display: true, details: { compact: true, summary: "cccp c1 ← Bob: hi" } };'
+            '  const legacy = { ...compact, details: undefined };'
+            '  return { collapsed: m.renderCellEvent(compact, o(false), t).render(200),'
+            '           narrow: m.renderCellEvent(compact, o(false), t).render(12),'
+            '           expanded: m.renderCellEvent(compact, o(true), t).render(200).length > 1,'
+            '           legacy: m.renderCellEvent(legacy, o(false), t) ?? null }; })()'
+        )
+        self.assertEqual(len(got["collapsed"]), 1)
+        self.assertIn("cccp c1 ← Bob: hi", got["collapsed"][0])
+        self.assertIn("<dim>", got["collapsed"][0])
+        self.assertEqual(len(got["narrow"]), 1, "one row at any width: truncated, never wrapped")
+        self.assertTrue(got["expanded"], "the expand toggle shows the raw event")
+        self.assertIsNone(got["legacy"], "an uncompacted event keeps Pi's default rendering")
+
+
 class EventSurface(unittest.TestCase):
     """A joined Pi comrade gets concise event turns and an explicit idle knob."""
 
@@ -1244,6 +1346,80 @@ class LivePiComrade(_LiveHarness, unittest.TestCase):
         self.assertFalse(self._alive(tower_pid),
                          f"orphaned watchtower {tower_pid} survived the Pi "
                          f"session (issue #12)")
+
+
+class LivePiCompactEvents(_LiveHarness, unittest.TestCase):
+    """CCCP_COMPACT_EVENTS=1 on a real Pi comrade with idle heartbeats on: an idle event reaches the model WITHOUT a turn and without a
+    transcript row, and a targeted message still starts a turn whose answer proves the idle line was in the model's context."""
+
+    IDLE_TIMEOUT = 180   # `--idle 1` emits after a minute of quiet; the join turn itself takes some of that
+
+    def _events_until(self, predicate, timeout, what, seen):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                event = self._events.get(timeout=min(1.0, max(0.01, deadline - time.monotonic())))
+            except queue.Empty:
+                continue
+            seen.append(event)
+            if predicate(event):
+                return event
+        raise AssertionError(f"timed out after {timeout}s waiting for {what}; event types seen: {[e.get('type') for e in seen]}")
+
+    def test_idle_is_silent_but_heard_and_a_message_still_turns(self):
+        nonce = uuid.uuid4().hex[:10]
+        self.env["CCCP_COMPACT_EVENTS"] = "1"
+        self._launch_pi(with_extension=True)
+        # Its own prompt, not joining_instructions(): "stop and wait" there let a model run a bash `sleep` to wait, and this test needs
+        # the session idle, because only an idle session shows whether a heartbeat starts a turn.
+        self._prompt(
+            f"You are a CCCP comrade under test. Do exactly this, using tools, with no questions asked:\n"
+            f"1. Call the cccp_join tool with cell '{self.slug}' and idle_minutes 1.\n"
+            f"2. Then call cccp_dispatch with cell '{self.slug}', NO 'to' parameter (a broadcast), and message starting exactly "
+            f"'{ALIAS_TRIGGER} PiTester' followed by one short sentence.\n"
+            f"3. Then END YOUR TURN at once. Never run a command to wait: cell events arrive on their own. When one asks you "
+            f"something, answer it with cccp_dispatch targeted to the sender.")
+        self.observer.await_line(lambda l: self._from_pi(l) and ALIAS_TRIGGER in l, self.JOIN_TIMEOUT,
+                                 "the Pi comrade's broadcast introduction")
+        seen = []
+        self._events_until(lambda e: e.get("type") == "agent_settled", self.JOIN_TIMEOUT, "the join run to settle", seen)
+
+        # Two heartbeats, 1m then 2m (they back off), and not one turn between them. The second matters twice over: "2m" is a value the
+        # model cannot guess from its prompt's `idle_minutes 1`, so naming it below proves the line reached its context.
+        idles = []
+        def heartbeat(e):
+            if e.get("type") == "agent_start":
+                self.fail(f"an idle heartbeat started a turn; idle events so far: {[i['content'] for i in idles]}")
+            if e.get("type") == "message_end" and e.get("message", {}).get("customType") == "cccp-event" \
+                    and "idle quiet=" in str(e["message"].get("content")):
+                idles.append(e["message"])
+            return len(idles) == 2
+        self._events_until(heartbeat, self.IDLE_TIMEOUT + 90, "two idle heartbeats", seen)
+        for message in idles:
+            self.assertIs(message.get("display"), False, "idle telemetry must not take a transcript row")
+            self.assertEqual((message.get("details") or {}).get("compact"), True)
+        quiet = re.search(r"idle quiet=(\S+)", str(idles[-1]["content"])).group(1)
+        self.assertNotEqual(quiet, "1m")
+
+        r = subprocess.run(
+            [str(CCCP), "dispatch", self.slug, "--to", self.pi_id, "-"],
+            input=f"Reply to me with exactly two words and nothing else: the quiet= value of the most recent CCCP idle event "
+                  f"you received, then cccp-proof-{nonce}",
+            env=dict(self.env, CCCP_COMRADE_ID=self.observer_id), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, f"dispatch failed: {r.stderr}")
+        # Minutes of quiet have backed the Pi comrade's own poll off too; waking it is what a sender who knows an event waits does.
+        subprocess.run([str(CCCP), "wake", self.slug], env=dict(self.env, CCCP_COMRADE_ID=self.pi_id),
+                       capture_output=True, text=True, timeout=30)
+        turn = []
+        self._events_until(lambda e: e.get("type") == "agent_start", self.REPLY_TIMEOUT, "the message's turn", turn)
+        self._events_until(lambda e: e.get("type") == "tool_execution_end" and e.get("toolName") == "cccp_dispatch",
+                           self.REPLY_TIMEOUT, "the reply's cccp_dispatch", turn)
+        # The observer's own poll has backed off over the quiet minutes; the reply is on the wire, so fetch it now.
+        subprocess.run([str(CCCP), "wake", self.slug], env=dict(self.env, CCCP_COMRADE_ID=self.observer_id),
+                       capture_output=True, text=True, timeout=30)
+        reply = self.observer.await_line(lambda l: self._from_pi(l) and f"cccp-proof-{nonce}" in l, self.REPLY_TIMEOUT,
+                                         "a targeted reply carrying the proof nonce")
+        self.assertIn(f'body="{quiet} ', reply, f"the latest idle line (quiet={quiet}) did not reach the model's context: {reply}")
 
 
 class LiveControl(_LiveHarness, unittest.TestCase):

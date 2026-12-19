@@ -30,7 +30,8 @@
  *                     Monitor tool. Messages are `steer`ed, so they reach the model at the next turn boundary of
  *                     a run in progress, as typed input does, rather than after the whole run (#74). Telemetry
  *                     lines (ready/idle/alias/filesystem/shutdown, a missed deadline) stay `followUp`: delivered,
- *                     but never in the middle of work. See `deliveries`. Emission policy belongs to cccp's own
+ *                     but never in the middle of work. See `deliveries`. With CCCP_COMPACT_EVENTS=1, telemetry costs no
+ *                     turn and no transcript row, and other batches draw as one row (`compactEvents`). Emission policy belongs to cccp's own
  *                     knobs (idle intervals, --quiet, alias opt-in), never to this extension.
  *
  *   cccp_dispatch     One message: cell is an argument, body goes over stdin (no shell-quoting hazards).
@@ -70,7 +71,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import { fileURLToPath } from "node:url";
-import { Container, Markdown, Text, type Component } from "@earendil-works/pi-tui";
+import { Container, Markdown, Text, truncateToWidth, type Component } from "@earendil-works/pi-tui";
 import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
@@ -181,24 +182,98 @@ export function steersLine(line: string): boolean {
 	return line.startsWith("message ") || /^part \d+\/\d+ /.test(line) || (line.startsWith("deadline ") && / result=met(?: |$)/.test(line));
 }
 
+/** CCCP_COMPACT_EVENTS=1 switches on compact events: telemetry reaches the model without a turn or a transcript row, and every other
+ *  watchtower batch draws as one line. For a person who works in the agent's own window, where a busy cell otherwise scrolls their
+ *  work away with event blocks and the agent's "OK" to each. Exactly "1"; anything else, or unset, is today's full-parity behavior.
+ *  Read at each delivery, so whatever sets it (a launcher, another extension at load) needs no ordering with this one. */
+export function compactEvents(env: NodeJS.ProcessEnv = process.env): boolean {
+	return env.CCCP_COMPACT_EVENTS === "1";
+}
+
+/** Whether a watchtower line, alone, asks nothing of the comrade: a closed list, so an event type this version does not know costs a
+ *  turn rather than going unheard. A met deadline is here because it only matters as the header of the message that met it, and
+ *  `deliveries` keeps it with that message whenever the two share a batch. A missed one, a shutdown, and every message are not. */
+export function silentLine(line: string): boolean {
+	return /^(?:ready|idle|alias|filesystem) /.test(line) || (line.startsWith("deadline ") && / result=met(?: |$)/.test(line));
+}
+
+/** The value of `key="…"` (a JSON string, as the watchtower writes body and preview) or `key=word` on one event line. */
+function field(line: string, key: string): string | undefined {
+	const quoted = line.match(new RegExp(`(?:^| )${key}="((?:[^"\\\\]|\\\\.)*)"`));
+	if (quoted) {
+		try {
+			return JSON.parse(`"${quoted[1]}"`) as string;
+		} catch {
+			return quoted[1];
+		}
+	}
+	return line.match(new RegExp(`(?:^| )${key}=(\\S+)`))?.[1];
+}
+
+/** One watchtower batch as one line for a person: what happened, who from, and a message's text with its whitespace folded. The model
+ *  never sees this; it gets the lines themselves. A `part` continues the message before it, so it extends that message's text. */
+export function compactSummary(cell: string, lines: readonly string[]): string {
+	const items: string[] = [];
+	const fold = (text: string) => text.replace(/\s+/g, " ").trim();
+	for (const line of lines) {
+		const type = line.split(" ", 1)[0];
+		if (type === "part") {
+			const at = items.length - 1;
+			if (at >= 0 && items[at].startsWith("← ")) items[at] = fold(items[at] + (field(line, "body") ?? ""));
+			else items.push(fold(line));
+			continue;
+		}
+		if (type === "message") {
+			const to = field(line, "to") === "*" ? " (all)" : "";
+			const preview = field(line, "preview");
+			const text = field(line, "body") ?? (preview === undefined ? "" : `${preview}…`);
+			items.push(fold(`← ${field(line, "from") ?? "?"}${to}: ${text}`));
+		} else if (type === "idle") items.push(`idle ${field(line, "quiet") ?? ""}`.trim());
+		else if (type === "alias") items.push(`alias +${field(line, "name") ?? "?"}`);
+		else if (type === "ready") items.push(`ready ${field(line, "v") ? `v${field(line, "v")}` : ""}`.trim());
+		else if (type === "filesystem") items.push(`file ${field(line, "op") ?? "?"} ${field(line, "path") ?? "?"} from ${field(line, "from") ?? "?"}`);
+		else if (type === "deadline") items.push(`deadline ${field(line, "result") === "met" ? "met" : "MISSED"} ${field(line, "comrade") ?? "?"}`);
+		else if (type === "shutdown") items.push(`shutdown reason=${field(line, "reason") ?? "?"}`);
+		else items.push(fold(line));
+	}
+	return `cccp ${cell} ${items.join(" · ")}`;
+}
+
 /** What the sink actually sends for one Outbound (#74). A watchtower batch splits in two: its message lines as one `steer`, then the
  *  rest as one `followUp`, each in arrival order, so a message overtakes telemetry but its parts are never split, reordered or sent
  *  twice. Any other Outbound passes through unchanged.
+ *
+ *  With `compact` (CCCP_COMPACT_EVENTS) the rest splits once more: its silent lines (`silentLine`) become a `followUp` with no turn and
+ *  no transcript row, delivered FIRST: on an idle session it is stored at once, so the turn the rest of the batch starts already sees
+ *  it (sent after, it would wait for that turn to end). Only what is left costs a turn. A met deadline steers with its message
+ *  as before, but alone it is silent. Every batch-derived delivery carries a `summary` for the TUI.
  *
  *  This runs in the sink, which every extension instance re-points on `session_start`, and not in the watchtower's stdout reader,
  *  which a `/reload` keeps alive from whichever instance armed it. A reader armed by an older version, which sent its batch as one
  *  `followUp` with no `lines`, is recognized by its `CCCP cell event <cell>: ` label and split the same way, so an upgrade by
  *  `/reload` applies this policy to watchtowers that are already running. */
-export function deliveries(cell: string, out: Outbound): Outbound[] {
+export function deliveries(cell: string, out: Outbound, compact = false): Outbound[] {
 	const label = eventMessage(cell, "");
 	const lines = out.lines ?? (out.deliverAs === "followUp" && out.content.startsWith(label) ? out.content.slice(label.length).split("\n") : undefined);
 	if (!lines) return [out];
-	const steer = lines.filter(steersLine);
-	const rest = lines.filter((line) => !steersLine(line));
-	return [
-		...(steer.length ? [{ content: eventMessage(cell, steer.join("\n")), deliverAs: "steer" as const, triggerTurn: true }] : []),
-		...(rest.length ? [{ content: eventMessage(cell, rest.join("\n")), deliverAs: "followUp" as const, triggerTurn: true }] : []),
-	];
+	let steer = lines.filter(steersLine);
+	let rest = lines.filter((line) => !steersLine(line));
+	if (!compact) {
+		return [
+			...(steer.length ? [{ content: eventMessage(cell, steer.join("\n")), deliverAs: "steer" as const, triggerTurn: true }] : []),
+			...(rest.length ? [{ content: eventMessage(cell, rest.join("\n")), deliverAs: "followUp" as const, triggerTurn: true }] : []),
+		];
+	}
+	// Steered lines that are all met deadlines carry no message: alone, a met deadline is telemetry.
+	if (steer.every(silentLine)) {
+		steer = [];
+		rest = lines;
+	}
+	const silent = rest.filter(silentLine);
+	const loud = rest.filter((line) => !silentLine(line));
+	const one = (group: string[], deliverAs: "steer" | "followUp", turn: boolean): Outbound[] =>
+		group.length ? [{ content: eventMessage(cell, group.join("\n")), deliverAs, triggerTurn: turn, display: turn, summary: compactSummary(cell, group) }] : [];
+	return [...one(silent, "followUp", false), ...one(steer, "steer", true), ...one(loud, "followUp", true)];
 }
 
 /** cccp's own test (`is_comrade_id`): an id always carries both '@' and ':', a shell-safe alias never does. */
@@ -227,8 +302,16 @@ type Tower = {
 };
 
 /** One thing a watchtower needs to tell the session. `lines` marks a batch of the watchtower's own stdout, which the sink splits by
- *  delivery class (`deliveries`); without it, `content` is delivered as it is. */
-export type Outbound = { content: string; deliverAs: "steer" | "followUp" | "nextTurn"; triggerTurn: boolean; lines?: string[] };
+ *  delivery class (`deliveries`); without it, `content` is delivered as it is. `display` false keeps it out of the transcript (the
+ *  model still gets it), and `summary` is its one-line form for the TUI; both are set only in compact mode (`compactEvents`). */
+export type Outbound = {
+	content: string;
+	deliverAs: "steer" | "followUp" | "nextTurn";
+	triggerTurn: boolean;
+	lines?: string[];
+	display?: boolean;
+	summary?: string;
+};
 
 /** The state that outlives an in-process `/reload`, parked on `globalThis`.
  *
@@ -395,10 +478,53 @@ class HeadTailMarkdown implements Component {
 	}
 }
 
+/** A compacted cell event in the transcript: its summary as one dim row, truncated to the width and never wrapped, so a busy cell
+ *  costs a person one row per batch (plus the blank row Pi puts before every custom message). Expanded (Pi's tool-output toggle),
+ *  the raw event follows, exactly as the model received it. */
+class CompactCellEvent implements Component {
+	// Plain fields, not parameter properties: Node's type stripping, which runs the tests, cannot erase those.
+	private readonly summary: string;
+	private readonly raw: string;
+	private readonly expanded: boolean;
+	private readonly pad: number;
+	private readonly dim: (text: string) => string;
+
+	constructor(summary: string, raw: string, expanded: boolean, pad: number, dim: (text: string) => string) {
+		this.summary = summary;
+		this.raw = raw;
+		this.expanded = expanded;
+		this.pad = pad;
+		this.dim = dim;
+	}
+
+	render(width: number): string[] {
+		const indent = " ".repeat(this.pad);
+		const head = truncateToWidth(this.dim(indent + this.summary), Math.max(1, width), "…");
+		if (!this.expanded) return [head];
+		return [head, ...new Text(this.dim(this.raw), this.pad, 0).render(width)];
+	}
+
+	invalidate(): void {}
+}
+
+/** The `cccp-event` message renderer. Only an event the sink compacted (`details.compact`, set in compact mode) draws compact; every
+ *  other one, including alarms, notices and the whole history of a session from before compact mode, keeps Pi's default rendering. */
+export function renderCellEvent(
+	message: { content: unknown; details?: unknown },
+	options: { expanded: boolean; outputPad?: number },
+	theme: { fg(color: string, text: string): string },
+): Component | undefined {
+	const details = message.details as { compact?: unknown; summary?: unknown } | undefined;
+	if (details?.compact !== true || typeof details.summary !== "string") return undefined;
+	const raw = typeof message.content === "string" ? message.content : JSON.stringify(message.content);
+	return new CompactCellEvent(details.summary, raw, options.expanded, options.outputPad ?? 0, (text) => theme.fg("dim", text));
+}
+
 export default function (pi: ExtensionAPI) {
 	const stash = getStash();
 	let sessionId: string | undefined;
 	registerTokenWatch(pi, log);
+	pi.registerMessageRenderer("cccp-event", renderCellEvent);
 
 	pi.on("session_start", (event, ctx) => {
 		sessionId = ctx.sessionManager.getSessionId();
@@ -406,14 +532,25 @@ export default function (pi: ExtensionAPI) {
 		// handover window buffered. On the fast path those buffered lines ARE the reload's whole cost: a
 		// couple of dozen milliseconds of events, delivered late rather than lost.
 		stash.sink = (cell, received) => {
-			for (const out of deliveries(cell, received)) {
-				log("INFO", `Deliver cell ${cell} event as ${out.deliverAs}: ${JSON.stringify(out.content)}`);
+			for (const out of deliveries(cell, received, compactEvents())) {
+				log("INFO", `Deliver cell ${cell} event as ${out.deliverAs}${out.triggerTurn ? "" : " without a turn"}: ${JSON.stringify(out.content)}`);
 				try {
-					pi.sendMessage({ customType: "cccp-event", content: out.content, display: true }, { deliverAs: out.deliverAs, triggerTurn: out.triggerTurn });
+					const details = out.summary === undefined ? undefined : { compact: true, summary: out.summary };
+					pi.sendMessage({ customType: "cccp-event", content: out.content, display: out.display ?? true, details }, { deliverAs: out.deliverAs, triggerTurn: out.triggerTurn });
 				} catch (e) {
 					// A throw here is an uncaughtException when it happens in an async callback, which exits pi
 					// and takes the comrade's window with it (#33). One dropped event, logged, is the price.
 					log("ERROR", `Drop cell ${cell} event, the session refused it (${e instanceof Error ? e.message : String(e)}): ${JSON.stringify(out.content)}`);
+					continue;
+				}
+				// Telemetry kept out of the transcript still shows, as the footer's latest cccp line. Its own guard: the event is
+				// already delivered, and a footer that cannot be drawn is not a dropped event.
+				if (out.display === false && out.summary !== undefined && ctx.hasUI) {
+					try {
+						ctx.ui.setStatus("cccp", out.summary);
+					} catch (e) {
+						log("WARN", `Show cell ${cell} telemetry in the footer failed: ${e instanceof Error ? e.message : String(e)}`);
+					}
 				}
 			}
 		};

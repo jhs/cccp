@@ -57,6 +57,16 @@ Both use `triggerTurn: true`, so either one wakes an idle comrade. The class is 
 
 The split happens where events reach the session, not where the watchtower's output is read. A `/reload` keeps the watchtower and its reader alive and re-points only the delivery end at the newly loaded code, so reloading into this version applies the split to watchtowers that are already running.
 
+### Compact events (`CCCP_COMPACT_EVENTS=1`)
+
+Some comrades share their window with a person, who works in it while the cell is busy. There, the full display above costs that person their screen: every batch is a labelled block, and every telemetry line buys a model turn whose only output is an acknowledgement. `CCCP_COMPACT_EVENTS=1` (exactly `1`; read at each delivery, so it may be set late, e.g. by another extension at load) changes what the person sees and nothing the model is told:
+
+- **Telemetry costs no turn.** `ready`, `idle`, `alias`, `filesystem`, and a met deadline alone are sent with `triggerTurn: false` and `display: false`. An idle session stores them at once, a running one appends them when its run ends, and the model reads them with whatever wakes it next. They take no transcript row; the latest one shows in Pi's footer instead (`cccp <slug> idle 32m`). The list is closed, so an event type this version does not know still costs a turn.
+- **Everything else still turns.** Messages and their parts (with a met deadline that heads them) steer as before; a missed deadline, a `shutdown` and any unknown line are a `followUp` with a turn. Silent lines go first, so a turn that the same batch starts already sees them.
+- **One row per batch.** Each batch that does show is drawn as one dim row, truncated to the width and never wrapped: `cccp <slug> ← Bob: <body…>`, `cccp <slug> deadline MISSED Bob`. Pi's tool-output expand toggle shows the raw event under it. Alarms (a deaf watchtower, a re-arm notice) are never compacted, and nor is anything sent without the setting, so older history keeps Pi's default rendering.
+
+Unset, or anything but `1`, keeps the full-parity behavior described above.
+
 ### Idle heartbeats
 
 A quiet cell still emits `idle quiet=<dur>` on cccp's backoff schedule, and under Pi each one wakes the model for a turn. `cccp_join` takes an optional `idle_minutes` to set `cccp watchtower --idle`: `0` disables heartbeats entirely, any other integer is the initial silence in minutes. Omit it and cccp's own default (30) stands — the extension holds no opinion of its own.
@@ -91,9 +101,10 @@ It needs the `pi` binary plus credentials (an `ANTHROPIC_API_KEY`/`PI_API_KEY` e
 | `CCCP_COMRADE_ID` | Optional override. By default derived Claude-Code-style at session start — `user@shorthost:pi-<last-6-hex-of-Pi-session-id>` — and exported, so the watchtowers, dispatches, and the bash tool share one stable identity for the whole session (`echo $CCCP_COMRADE_ID`). |
 | `CCCP_PLUGIN_DATA` | Optional cccp data directory. Defaults to the Claude plugin's conventional `${CLAUDE_CONFIG_DIR:-~/.claude}/plugins/data/cccp-CCCP` when it exists (a shared store: same-machine Claude and Pi comrades reach the same local-fs cells); on a Claude-less machine, `~/.pi/cccp` is auto-created on first run, announced by a one-time in-session INFO message pointing at the `cccp-setup` skill. |
 
+| `CCCP_COMPACT_EVENTS` | Off by default. Exactly `1` keeps cell telemetry out of turns and off the screen, and draws each other event batch as one row; the model's content is unchanged. See [Compact events](#compact-events-cccp_compact_events1). |
 | `CCCP_DO_PI_TELEMETRY` | Off by default. Truthy (anything but empty, `0`, `false`, `no`, `off`) makes each turn leave a context-usage snapshot at `$CCCP_PLUGIN_DATA/telemetry/<v-major|inline>/pi/<session-id>.json`, so `claude-tokens status <comrade-id>` can report on this session from outside it. See [docs/telemetry-snapshots.md](../../docs/telemetry-snapshots.md). |
 
-`CCCP_DO_PI_TELEMETRY` is the one variable this integration adds, and it earns that by carrying something no existing variable can: **consent to write files**. `CCCP_PLUGIN_DATA` says where cccp data lives and is filled in automatically when unset, so it cannot double as a yes. Loading this extension so a session can watch its own context is one decision; leaving files on disk for other processes to read is another, and the second is not implied by the first.
+`CCCP_COMPACT_EVENTS` and `CCCP_DO_PI_TELEMETRY` are the two variables this integration adds. The first is a display choice that only whoever launches Pi can make: whether a person shares this window. The second earns its place by carrying something no existing variable can: **consent to write files**. `CCCP_PLUGIN_DATA` says where cccp data lives and is filled in automatically when unset, so it cannot double as a yes. Loading this extension so a session can watch its own context is one decision; leaving files on disk for other processes to read is another, and the second is not implied by the first.
 
 Snapshot writing does **not** sit behind `token_watch`. That tool gates a subscription — whether this session gets told about its own context — whereas a snapshot is for observers outside the session, who cannot ask the agent to switch anything on. Switched on but unable to write (no `CCCP_PLUGIN_DATA`, or an unwritable one) is reported to the model at session start rather than silently skipped: from outside, a session writing nothing looks exactly like a dead one.
 

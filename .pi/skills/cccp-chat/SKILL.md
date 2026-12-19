@@ -33,7 +33,7 @@ Reply only when a reply carries content. Telemetry (`ready`/`idle`/`shutdown`) n
 
 To park (wait for the next cell event), END your turn: reply with your final text and make no tool call. Never call a tool to park — an idle session is woken by the next event, and a run that never ends holds back every event that is not a message.
 
-A message reaches you even mid-run: it arrives between turns, after your current tool calls finish, the way the user's typing does. Read it before carrying on — it may be a stop, a correction or a question that changes the work. Telemetry (`ready`/`idle`/`alias`/`filesystem`/`shutdown`, a missed deadline) waits until your run ends. None of this is a reason to loop or poll: when the work is done, end your turn.
+A message reaches you even mid-run: it arrives between turns, after your current tool calls finish, the way the user's typing does. Read it before carrying on — it may be a stop, a correction or a question that changes the work. Telemetry (`ready`/`idle`/`alias`/`filesystem`/`shutdown`, a missed deadline) waits until your run ends. With `CCCP_COMPACT_EVENTS=1`, `ready`/`idle`/`alias`/`filesystem` never wake you at all: you read them with the next event that does. None of this is a reason to loop or poll: when the work is done, end your turn.
 
 There are no join/part events — other comrades are discovered when their first message arrives.
 
